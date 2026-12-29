@@ -11,6 +11,8 @@ use PayMongo\Payment\Model\AdminNotice;
 use PayMongo\Payment\Model\Order\CaptureMode;
 use PayMongo\Payment\Model\Order\PaymentCapture;
 use PayMongo\Payment\Model\Order\PaymentConfirmation;
+use PayMongo\Payment\Model\Order\PaymentVerification;
+use Magento\Framework\Notification\NotifierInterface;
 use PayMongo\Payment\Observer\CaptureOnShipment;
 use Magento\Framework\DB\Transaction;
 use Magento\Framework\DB\TransactionFactory;
@@ -95,6 +97,7 @@ class CaptureOnShipmentTest extends TestCase
         $this->order->method('getStoreId')->willReturn(1);
         $this->order->method('getIncrementId')->willReturn('000000028');
         $this->order->method('getGrandTotal')->willReturn(1500.00);
+        $this->order->method('getOrderCurrencyCode')->willReturn('PHP');
 
         $captureMode = $this->createStub(CaptureMode::class);
         $captureMode->method('isAuthorizeOnly')->willReturn(true);
@@ -113,7 +116,8 @@ class CaptureOnShipmentTest extends TestCase
             $orderFactory,
             $this->lockManager,
             $this->auditLogger,
-            $this->createStub(Logger::class)
+            $this->createStub(Logger::class),
+            new PaymentVerification($this->createStub(NotifierInterface::class), $this->createStub(Logger::class))
         );
 
         $this->observer = new CaptureOnShipment(
@@ -139,7 +143,7 @@ class CaptureOnShipmentTest extends TestCase
                 'status'   => 'succeeded',
                 'payments' => [['id' => self::PAYMENT_ID, 'attributes' => ['status' => 'paid']]],
             ]]]);
-        $this->paymentConfirmation->expects($this->never())->method('checkPaymentIntent');
+        $this->givenIntentStatus('awaiting_capture');
         $this->order->method('canInvoice')->willReturn(true);
 
         $this->expectInvoice();
@@ -165,7 +169,7 @@ class CaptureOnShipmentTest extends TestCase
         $this->givenLock();
         $this->paymongoClient->expects($this->once())->method('capturePaymentIntent')
             ->willThrowException(new LocalizedException(__('PayMongo API error: card_declined')));
-        $this->givenIntentStatus('awaiting_capture');
+        $this->givenHeldThenStatus('awaiting_capture');
         $this->order->method('canHold')->willReturn(true);
 
         $this->expectCaptureFailure('NOT been charged', 'awaiting_capture');
@@ -182,18 +186,15 @@ class CaptureOnShipmentTest extends TestCase
     }
 
     /**
-     * An authorisation that has expired or been cancelled is no longer read as "already
-     * captured" from a resource_invalid_state error, so it is never invoiced as paid.
+     * An authorisation that has expired or been cancelled is never invoiced as paid. PayMongo is
+     * asked about the hold first, so it is not even sent a capture.
      *
      * @return void
      */
     public function testInvalidStateOnAnUncapturedIntentIsNotInvoiced(): void
     {
         $this->givenLock();
-        $this->paymongoClient->expects($this->once())->method('capturePaymentIntent')
-            ->willThrowException(new LocalizedException(
-                __('PayMongo API error: {"errors":[{"code":"resource_invalid_state"}]}')
-            ));
+        $this->paymongoClient->expects($this->never())->method('capturePaymentIntent');
         $this->givenIntentStatus('cancelled');
         $this->order->method('canHold')->willReturn(true);
 
@@ -215,10 +216,7 @@ class CaptureOnShipmentTest extends TestCase
     public function testIntentAlreadyCapturedIsInvoiced(): void
     {
         $this->givenLock();
-        $this->paymongoClient->expects($this->once())->method('capturePaymentIntent')
-            ->willThrowException(new LocalizedException(
-                __('PayMongo API error: {"errors":[{"code":"resource_invalid_state"}]}')
-            ));
+        $this->paymongoClient->expects($this->never())->method('capturePaymentIntent');
         $this->givenIntentStatus('succeeded', self::PAYMENT_ID);
         $this->order->method('canInvoice')->willReturn(true);
 
@@ -249,12 +247,7 @@ class CaptureOnShipmentTest extends TestCase
         $this->givenLock();
         $this->paymongoClient->expects($this->once())->method('capturePaymentIntent')
             ->willThrowException(new LocalizedException(__('Connection timed out')));
-        if ($status === null) {
-            $this->paymentConfirmation->expects($this->once())->method('checkPaymentIntent')
-                ->willThrowException(new LocalizedException(__('Connection timed out')));
-        } else {
-            $this->givenIntentStatus($status);
-        }
+        $this->givenHeldThenStatus($status);
         $this->order->method('canHold')->willReturn(true);
 
         $this->expectCaptureFailure('could not be confirmed whether the customer was charged', $statusLabel);
@@ -281,6 +274,65 @@ class CaptureOnShipmentTest extends TestCase
     }
 
     /**
+     * A card held for a different amount from the order total is not captured: the customer is not
+     * charged the wrong amount. The order is held with an "ACTION NEEDED" comment, the hold stays
+     * recorded as still held, and the admin is told.
+     *
+     * @return void
+     */
+    public function testCardHeldForADifferentAmountIsNotCaptured(): void
+    {
+        $this->givenLock();
+        $this->givenIntentStatus('awaiting_capture', null, 140000);
+        $this->paymongoClient->expects($this->never())->method('capturePaymentIntent');
+        $this->invoiceService->expects($this->never())->method('prepareInvoice');
+        $this->auditLogger->expects($this->never())->method('logCapture');
+        $this->order->method('canHold')->willReturn(true);
+        $this->order->expects($this->once())->method('hold');
+        $this->order->expects($this->once())->method('save');
+        $this->expectComment('PayMongo authorised PHP 1,400.00');
+        $this->adminNotice->expects($this->once())->method('error')->with(
+            $this->callback(
+                static fn ($message): bool => str_contains((string) $message, 'authorised a different amount')
+                    && str_contains((string) $message, 'has not been charged')
+            )
+        );
+
+        $this->observer->execute($this->shipmentObserver());
+
+        $this->assertCaptureResult(PaymentCapture::RESULT_NOT_CAPTURED, 'awaiting_capture');
+    }
+
+    /**
+     * A card hold already reported as not matching the total (by an older version, which stored no
+     * capture result) is not held or commented on again, and the notice does not claim it was.
+     *
+     * @return void
+     */
+    public function testCardHoldAlreadyReportedIsNotClaimedAsHeldAgain(): void
+    {
+        $this->additionalInformation[PaymentVerification::MISMATCH_KEY] = self::INTENT_ID . ':140000:PHP';
+        $this->givenLock();
+        $this->givenIntentStatus('awaiting_capture', null, 140000);
+        $this->paymongoClient->expects($this->never())->method('capturePaymentIntent');
+        $this->invoiceService->expects($this->never())->method('prepareInvoice');
+        $this->auditLogger->expects($this->never())->method('logCapture');
+        $this->order->expects($this->never())->method('hold');
+        $this->order->expects($this->never())->method('addCommentToStatusHistory');
+        $this->order->expects($this->once())->method('save');
+        $this->adminNotice->expects($this->once())->method('error')->with(
+            $this->callback(
+                static fn ($message): bool => str_contains((string) $message, 'still holds a different amount')
+                    && !str_contains((string) $message, 'put on hold')
+            )
+        );
+
+        $this->observer->execute($this->shipmentObserver());
+
+        $this->assertCaptureResult(PaymentCapture::RESULT_NOT_CAPTURED, 'awaiting_capture');
+    }
+
+    /**
      * An order that cannot be held (still Pending Payment, say) is still commented on, and
      * the admin is still warned.
      *
@@ -291,7 +343,7 @@ class CaptureOnShipmentTest extends TestCase
         $this->givenLock();
         $this->paymongoClient->expects($this->once())->method('capturePaymentIntent')
             ->willThrowException(new LocalizedException(__('PayMongo API error: card_declined')));
-        $this->givenIntentStatus('awaiting_capture');
+        $this->givenHeldThenStatus('awaiting_capture');
         $this->order->method('canHold')->willReturn(false);
 
         $this->expectCaptureFailure('NOT been charged', 'awaiting_capture');
@@ -357,7 +409,7 @@ class CaptureOnShipmentTest extends TestCase
     public function testLockedOrderIsNotCaptured(): void
     {
         $this->lockManager->expects($this->once())->method('lock')
-            ->with('paymongo_order_000000028', 30)
+            ->with('paymongo_order_000000028', 10)
             ->willReturn(false);
         $this->lockManager->expects($this->never())->method('unlock');
         $this->paymongoClient->expects($this->never())->method('capturePaymentIntent');
@@ -390,7 +442,7 @@ class CaptureOnShipmentTest extends TestCase
             ->willReturn(['data' => ['attributes' => [
                 'payments' => [['id' => self::PAYMENT_ID, 'attributes' => ['status' => 'paid']]],
             ]]]);
-        $this->paymentConfirmation->expects($this->never())->method('checkPaymentIntent');
+        $this->givenIntentStatus('awaiting_capture');
         $this->order->method('canInvoice')->willReturn(true);
         $this->invoiceService->expects($this->once())->method('prepareInvoice')
             ->willThrowException(new LocalizedException(__('The invoice cannot be created.')));
@@ -473,7 +525,7 @@ class CaptureOnShipmentTest extends TestCase
             ->willReturn(['data' => ['attributes' => [
                 'payments' => [['id' => self::PAYMENT_ID, 'attributes' => ['status' => 'paid']]],
             ]]]);
-        $this->paymentConfirmation->expects($this->never())->method('checkPaymentIntent');
+        $this->givenIntentStatus('awaiting_capture');
         $this->order->method('canInvoice')->willReturn(false);
         $this->invoiceService->expects($this->never())->method('prepareInvoice');
         $this->auditLogger->expects($this->once())->method('logCapture');
@@ -505,24 +557,68 @@ class CaptureOnShipmentTest extends TestCase
     private function givenLock(): void
     {
         $this->lockManager->expects($this->once())->method('lock')
-            ->with('paymongo_order_000000028', 30)
+            ->with('paymongo_order_000000028', 10)
             ->willReturn(true);
         $this->lockManager->expects($this->once())->method('unlock')->with('paymongo_order_000000028');
     }
 
     /**
+     * PayMongo reports the payment intent once, before any capture. A held card is for the order's
+     * PHP 1,500.00 unless another amount is given.
+     *
      * @param string $status
+     * @param string|null $paymentId
+     * @param int $amount Amount held or taken, in centavos
      * @return void
      */
-    private function givenIntentStatus(string $status, ?string $paymentId = null): void
+    private function givenIntentStatus(string $status, ?string $paymentId = null, int $amount = 150000): void
     {
         $this->paymentConfirmation->expects($this->once())->method('checkPaymentIntent')
             ->with(self::INTENT_ID, 1)
-            ->willReturn([
-                'pi_status'  => $status,
-                'authorized' => $status === 'awaiting_capture',
-                'payment_id' => $paymentId,
-            ]);
+            ->willReturn($this->intent($status, $paymentId, $amount));
+    }
+
+    /**
+     * PayMongo reports the card held for the order's total, then, after the capture call fails, the
+     * given status, or no answer at all for null.
+     *
+     * @param string|null $status
+     * @return void
+     */
+    private function givenHeldThenStatus(?string $status): void
+    {
+        $answers = [$this->intent('awaiting_capture', null, 150000)];
+        $this->paymentConfirmation->expects($this->exactly(2))->method('checkPaymentIntent')
+            ->with(self::INTENT_ID, 1)
+            ->willReturnCallback(function () use (&$answers, $status) {
+                if ($answers !== []) {
+                    return array_shift($answers);
+                }
+                if ($status === null) {
+                    throw new LocalizedException(__('Connection timed out'));
+                }
+                return $this->intent($status, null, 150000);
+            });
+    }
+
+    /**
+     * A PaymentConfirmation::checkPaymentIntent() result.
+     *
+     * @param string $status
+     * @param string|null $paymentId
+     * @param int $amount
+     * @return array<string, mixed>
+     */
+    private function intent(string $status, ?string $paymentId, int $amount): array
+    {
+        return [
+            'confirmed'  => in_array($status, ['succeeded', 'awaiting_capture'], true),
+            'pi_status'  => $status,
+            'authorized' => $status === 'awaiting_capture',
+            'payment_id' => $paymentId,
+            'amount'     => $amount,
+            'currency'   => 'PHP',
+        ];
     }
 
     /**

@@ -200,4 +200,107 @@ class PaymentConfirmationTest extends TestCase
         ]));
         $this->assertNull($this->paymentConfirmation->findPaidPaymentId([]));
     }
+
+    /**
+     * The amount reported for a paid checkout session is its paid payment's.
+     *
+     * @return void
+     */
+    public function testAPaidCheckoutSessionReportsThePaidAmount(): void
+    {
+        $this->client->method('retrieveCheckoutSession')->willReturn(
+            ['data' => ['attributes' => [
+                'status' => 'paid',
+                'payment_intent' => ['id' => 'pi_1'],
+                'payments' => [
+                    ['id' => 'pay_0', 'attributes' => ['status' => 'failed', 'amount' => 1, 'currency' => 'PHP']],
+                    ['id' => 'pay_1', 'attributes' => ['status' => 'paid', 'amount' => 125050, 'currency' => 'PHP']],
+                ],
+            ]]]
+        );
+        $this->client->method('retrievePaymentIntent')->willReturn(
+            ['data' => ['attributes' => ['status' => 'succeeded', 'amount' => 999, 'currency' => 'PHP']]]
+        );
+
+        $result = $this->paymentConfirmation->checkCheckoutSession('cs_1', 1);
+
+        $this->assertSame(125050, $result['amount']);
+        $this->assertSame('PHP', $result['currency']);
+    }
+
+    /**
+     * A card held under Authorize Only has no paid payment: the amount is what its intent authorised.
+     *
+     * @return void
+     */
+    public function testAHeldCardReportsTheAuthorisedAmount(): void
+    {
+        $this->client->method('retrieveCheckoutSession')->willReturn(
+            ['data' => ['attributes' => ['status' => 'active', 'payment_intent' => ['id' => 'pi_1']]]]
+        );
+        $this->client->method('retrievePaymentIntent')->willReturn(
+            ['data' => ['attributes' => [
+                'status' => 'awaiting_capture',
+                'capture_type' => 'manual',
+                'amount' => 80000,
+                'currency' => 'PHP',
+                'payments' => [],
+            ]]]
+        );
+
+        $session = $this->paymentConfirmation->checkCheckoutSession('cs_1', 1);
+        $intent = $this->paymentConfirmation->checkPaymentIntent('pi_1', 1);
+
+        $this->assertSame(['amount' => 80000, 'currency' => 'PHP'], [
+            'amount' => $session['amount'],
+            'currency' => $session['currency'],
+        ]);
+        $this->assertSame(['amount' => 80000, 'currency' => 'PHP'], [
+            'amount' => $intent['amount'],
+            'currency' => $intent['currency'],
+        ]);
+    }
+
+    /**
+     * With no paid payment, an intent PayMongo captured automatically reports its whole amount, which
+     * is what it charged. One captured manually may have been captured for less in the PayMongo
+     * Dashboard, so its amount is not taken as what was charged.
+     *
+     * @return void
+     */
+    public function testACapturedIntentWithNoPaidPaymentReportsItsAmountOnlyIfCapturedAutomatically(): void
+    {
+        $automatic = ['status' => 'succeeded', 'capture_type' => 'automatic', 'amount' => 80000, 'currency' => 'PHP'];
+        $manual = ['capture_type' => 'manual'] + $automatic;
+
+        $this->assertSame(
+            ['amount' => 80000, 'currency' => 'PHP'],
+            $this->paymentConfirmation->amountTaken([], $automatic)
+        );
+        $this->assertSame(
+            ['amount' => null, 'currency' => null],
+            $this->paymentConfirmation->amountTaken([], $manual)
+        );
+        $this->assertSame(
+            ['amount' => 60000, 'currency' => 'PHP'],
+            $this->paymentConfirmation->amountTaken(
+                [['id' => 'pay_1', 'attributes' => ['status' => 'paid', 'amount' => 60000, 'currency' => 'PHP']]],
+                $manual
+            ),
+            'A manual capture\'s paid payment states what was charged.'
+        );
+    }
+
+    /**
+     * An amount PayMongo does not report is null, never zero, so it can never match an order.
+     *
+     * @return void
+     */
+    public function testAnUnreportedAmountIsNull(): void
+    {
+        $this->assertSame(
+            ['amount' => null, 'currency' => null],
+            $this->paymentConfirmation->amountTaken([['id' => 'pay_1']], [])
+        );
+    }
 }

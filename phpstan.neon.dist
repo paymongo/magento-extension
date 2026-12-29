@@ -1,0 +1,24 @@
+# PHPStan configuration for the module.
+#
+# Run it from the root of a Magento install that has the module in
+# app/code/PayMongo/Payment:
+#
+#   vendor/bin/phpstan analyse -c app/code/PayMongo/Payment/phpstan.neon.dist
+#
+# Paths below are relative to this file. The bootstrap file is Magento's own
+# PHPStan autoloader, which generates the *Factory and extension-attribute
+# classes that otherwise only exist after setup:di:compile.
+parameters:
+    level: 1
+    paths:
+        - .
+    excludePaths:
+        - Test/*
+    bootstrapFiles:
+        - ../../../../dev/tests/static/framework/Magento/PhpStan/autoload.php
+    ignoreErrors:
+        # Magento's logger pattern: Monolog marks Logger @final, Magento modules extend it.
+        - '#extends @final class Monolog\\Logger#'
+        # False positive: Magento's test autoloader generates a stand-in for any class
+        # named *Factory, including the real ResultFactory, which hides its constants.
+        - '#Access to undefined constant Magento\\Framework\\Controller\\ResultFactory::TYPE_#'

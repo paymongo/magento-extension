@@ -1,6 +1,6 @@
 # Merchant Install Guide
 
-**PayMongo for Magento 2 — v2.0.1**
+**PayMongo for Magento 2 — v2.0.2**
 
 This guide walks you through installing and configuring the PayMongo payment extension on your Magento 2 store. No developer experience required.
 
@@ -22,11 +22,19 @@ You will need:
 Ask your developer to run the following commands on the server:
 
 ```bash
-composer require paymongo/module-magento2-paymongo
+composer require paymongo/module-magento2-paymongo:2.0.2
 bin/magento module:enable PayMongo_Payment
 bin/magento setup:upgrade
 bin/magento cache:flush
 ```
+
+The command installs the latest release by its exact version number. Your developer can
+confirm the download is PayMongo's release by following
+[Verifying a release](../README.md#verifying-a-release).
+
+Keep the extension on the latest release. Because the version is exact, it does not upgrade
+on its own: ask your developer to check for a new release regularly and upgrade when there is
+one. See [Staying on the latest release](../README.md#staying-on-the-latest-release).
 
 Once done, the extension is installed. You will configure it through the admin panel — no further server access is needed.
 
@@ -173,12 +181,25 @@ If a customer paid but the order shows Pending Payment (usually because the webh
 2. Click **Refresh from PayMongo** in the top button bar
 3. Magento will fetch the current payment status from PayMongo and update the order automatically
 
+### Order "On Hold" with an "ACTION NEEDED" comment?
+
+The customer paid, but PayMongo reports a different amount from the order total, so the order was put on hold instead of being marked as paid. The comment shows both amounts, and the same alert appears in **System Messages**.
+
+1. Find the payment named in the comment in the PayMongo Dashboard
+2. If the payment is correct, click **Unhold**, then **Invoice** to create the invoice
+3. If it isn't, refund the customer in the PayMongo Dashboard, then click **Unhold** and **Cancel**. Magento can't cancel an order while it's on hold
+
+**Card orders with Authorize Only:** if the comment says PayMongo *authorised* a different amount, the card has not been charged, and shipping or invoicing the order will not charge it. Either capture the payment in the PayMongo Dashboard, then click **Unhold** and create the invoice with **Capture Offline**, or click **Unhold** and then **Cancel**, which releases the hold on the customer's card.
+
 ---
 
 ## Frequently asked questions
 
 **Which currencies are supported?**
 Philippine Peso (PHP) only. Carts in other currencies will not show PayMongo methods.
+
+**Why does PayMongo's payment page show one line instead of the items?**
+PayMongo charges what the line items add up to, so they must add up to exactly the order total. When they can't, the order is sent as one line for the exact total ("Magento Order #…") instead. This happens with store credit, gift cards, reward points, gift wrapping, fixed product tax and discounts applied before tax, and can happen on ordinary orders when tax is rounded per row (usually when catalog prices exclude tax). The customer is always charged the correct amount.
 
 **Can I offer different methods on different stores?**
 Yes. Each method can be enabled or disabled independently per store view.
@@ -188,6 +209,9 @@ SAQ A — the lightest tier. Card data is handled entirely by PayMongo and never
 
 **What happens if a payment webhook is delayed?**
 The order stays in Pending Payment until the webhook arrives. Use the **Refresh from PayMongo** button on the order view for immediate recovery.
+
+**Can two stores share one PayMongo account?**
+Yes, but give each store its own order number prefix (for example `A` and `B`), so the same order number never exists on both. Magento has no admin setting for this, so ask your developer to set it. See *Multiple installations sharing one PayMongo account* in the README.
 
 ---
 

@@ -8,6 +8,7 @@ use PayMongo\Payment\Logger\Logger;
 use PayMongo\Payment\Model\Order\CaptureMode;
 use PayMongo\Payment\Model\Order\PaidCancelledOrder;
 use PayMongo\Payment\Model\Order\PaymentConfirmation;
+use PayMongo\Payment\Model\Order\PaymentVerification;
 use Magento\Framework\App\Action\HttpGetActionInterface;
 use Magento\Framework\App\RequestInterface;
 use Magento\Framework\Controller\ResultFactory;
@@ -76,6 +77,9 @@ class Success implements HttpGetActionInterface
     /** @var PaidCancelledOrder */
     private PaidCancelledOrder $paidCancelledOrder;
 
+    /** @var PaymentVerification */
+    private PaymentVerification $paymentVerification;
+
     /**
      * Same lock name and wait the Webhook controller uses, so the two paths serialise
      * against each other rather than each against itself.
@@ -97,6 +101,7 @@ class Success implements HttpGetActionInterface
      * @param LockManagerInterface $lockManager
      * @param OrderFactory $orderFactory
      * @param PaidCancelledOrder $paidCancelledOrder
+     * @param PaymentVerification $paymentVerification
      */
     public function __construct(
         RequestInterface $request,
@@ -111,7 +116,8 @@ class Success implements HttpGetActionInterface
         Logger $logger,
         LockManagerInterface $lockManager,
         OrderFactory $orderFactory,
-        PaidCancelledOrder $paidCancelledOrder
+        PaidCancelledOrder $paidCancelledOrder,
+        PaymentVerification $paymentVerification
     ) {
         $this->request = $request;
         $this->paymentConfirmation = $paymentConfirmation;
@@ -126,6 +132,7 @@ class Success implements HttpGetActionInterface
         $this->lockManager = $lockManager;
         $this->orderFactory = $orderFactory;
         $this->paidCancelledOrder = $paidCancelledOrder;
+        $this->paymentVerification = $paymentVerification;
     }
 
     /**
@@ -180,7 +187,9 @@ class Success implements HttpGetActionInterface
                         $order,
                         $isAuthorizeOnly,
                         $result['payment_intent_id'],
-                        $result['payment_id']
+                        $result['payment_id'],
+                        $result['amount'],
+                        $result['currency']
                     );
                 } else {
                     $this->logger->warning('Unexpected PayMongo session status on return', [
@@ -206,7 +215,14 @@ class Success implements HttpGetActionInterface
                 ]);
 
                 if ($result['confirmed']) {
-                    $this->finalizeUnderLock($order, $result['authorized'], null, $result['payment_id']);
+                    $this->finalizeUnderLock(
+                        $order,
+                        $result['authorized'],
+                        null,
+                        $result['payment_id'],
+                        $result['amount'],
+                        $result['currency']
+                    );
                 } else {
                     $this->logger->warning('Unexpected PayMongo DOB intent status on return', [
                         'order_id' => $order->getIncrementId(),
@@ -272,17 +288,26 @@ class Success implements HttpGetActionInterface
      * OrderRepository::get() memoises instances for the request, so it would hand back
      * the very object we are trying to refresh.
      *
+     * A payment that is not the order's grand total puts the order on hold instead
+     * (PaymentVerification), and an Authorize Only card hold is then never captured. The customer
+     * still sees the success page: PayMongo took or holds their money, and the admin decides what
+     * happens next.
+     *
      * @param Order $order
      * @param bool $isAuthorizeOnly
      * @param string|null $paymentIntentId
      * @param string|null $paymentId
+     * @param int|null $amount Amount PayMongo took or holds, in centavos
+     * @param string|null $currency Currency PayMongo reports for it
      * @return void
      */
     private function finalizeUnderLock(
         Order $order,
         bool $isAuthorizeOnly,
         ?string $paymentIntentId,
-        ?string $paymentId
+        ?string $paymentId,
+        ?int $amount,
+        ?string $currency
     ): void {
         $lockName = self::ORDER_LOCK_PREFIX . $order->getIncrementId();
 
@@ -307,6 +332,32 @@ class Success implements HttpGetActionInterface
             }
             if ($paymentId) {
                 $payment->setAdditionalInformation('paymongo_payment_id', $paymentId);
+            }
+
+            // The IDs above are saved with a held order on purpose: they come from the order's own
+            // checkout session, and they name the payment the admin checks, then refunds or invoices.
+            if (in_array($order->getState(), PaymentConfirmation::AWAITING_PAYMENT_STATES, true)
+                && !$this->paymentVerification->amountMatches($order, $amount, $currency)
+            ) {
+                $storedIntentId = (string) $payment->getAdditionalInformation('paymongo_payment_intent_id') ?: null;
+                // An Authorize Only card is only held, not charged yet, so it is held back from capture.
+                if ($isAuthorizeOnly) {
+                    $this->paymentVerification->holdForAuthorisationMismatch(
+                        $order,
+                        $amount,
+                        $currency,
+                        $storedIntentId
+                    );
+                } else {
+                    $this->paymentVerification->holdForMismatch(
+                        $order,
+                        $amount,
+                        $currency,
+                        $paymentId ?: $storedIntentId
+                    );
+                }
+                $this->orderRepository->save($order);
+                return;
             }
 
             if ($isAuthorizeOnly) {

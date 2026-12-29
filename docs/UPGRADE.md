@@ -6,10 +6,14 @@
 
 ## Upgrading to a new release
 
-Update the package, then let Magento apply the new release:
+Upgrade to each new release soon after it is published, so your store always runs the latest
+one. To check whether a newer release is available, see
+[Staying on the latest release](../README.md#staying-on-the-latest-release).
+
+Require the exact version you are upgrading to, then let Magento apply the new release:
 
 ```bash
-composer update paymongo/module-magento2-paymongo
+composer require paymongo/module-magento2-paymongo:2.0.2
 
 bin/magento setup:upgrade
 bin/magento setup:di:compile
@@ -27,6 +31,10 @@ with the new release, then run the `bin/magento` commands above.
 
 Check the [Changelog](../README.md#changelog) before upgrading. Any release that needs a step
 beyond the commands above is listed below.
+
+Upgrade on a staging copy first, and confirm the download is PayMongo's release before you
+deploy it: see [Verifying a release](../README.md#verifying-a-release). Avoid a bare
+`composer update`, which can pull in a version you have not reviewed.
 
 ---
 

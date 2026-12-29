@@ -13,6 +13,8 @@ use PayMongo\Payment\Model\Order\PaidCancelledOrder;
 use PayMongo\Payment\Model\Order\PaymentCapture;
 use PayMongo\Payment\Model\Order\PaymentConfirmation;
 use PayMongo\Payment\Model\Order\PaymentReference;
+use PayMongo\Payment\Model\Order\PaymentVerification;
+use PayMongo\Payment\Model\Order\PaymongoUnavailableException;
 use Magento\Framework\App\Action\HttpPostActionInterface;
 use Magento\Framework\App\CsrfAwareActionInterface;
 use Magento\Framework\App\Request\InvalidRequestException;
@@ -43,7 +45,7 @@ use Magento\Sales\Model\Service\InvoiceService;
  *
  * Handled events:
  * - payment.paid / checkout_session.payment.paid — transitions order to Processing and creates invoice
- * - payment.failed — cancels the order
+ * - payment.failed — notes the declined attempt; the order stays open for a retry
  *
  * CSRF validation is intentionally disabled; this endpoint is called by an
  * external system and cannot carry a Magento CSRF token.
@@ -68,6 +70,12 @@ class Webhook implements HttpPostActionInterface, CsrfAwareActionInterface
 
     /** Forward allowance for clock skew between PayMongo's hosts and this server. */
     private const SIGNATURE_CLOCK_SKEW_SECONDS = 60;
+
+    /**
+     * Payment intent statuses PayMongo can still report just after sending a paid event, while it
+     * finishes the payment. An event without an amount is retried while the intent is in one of them.
+     */
+    private const STILL_PROCESSING_STATUSES = ['processing', 'awaiting_next_action'];
 
     /** @var RequestInterface */
     private RequestInterface $request;
@@ -120,6 +128,9 @@ class Webhook implements HttpPostActionInterface, CsrfAwareActionInterface
     /** @var OrderStatusHistoryRepositoryInterface */
     private OrderStatusHistoryRepositoryInterface $historyRepository;
 
+    /** @var PaymentVerification */
+    private PaymentVerification $paymentVerification;
+
     /**
      * @param RequestInterface $request
      * @param JsonFactory $jsonFactory
@@ -138,6 +149,7 @@ class Webhook implements HttpPostActionInterface, CsrfAwareActionInterface
      * @param PaymentConfirmation $paymentConfirmation
      * @param PaidCancelledOrder $paidCancelledOrder
      * @param OrderStatusHistoryRepositoryInterface $historyRepository
+     * @param PaymentVerification $paymentVerification
      */
     public function __construct(
         RequestInterface $request,
@@ -156,7 +168,8 @@ class Webhook implements HttpPostActionInterface, CsrfAwareActionInterface
         CaptureMode $captureMode,
         PaymentConfirmation $paymentConfirmation,
         PaidCancelledOrder $paidCancelledOrder,
-        OrderStatusHistoryRepositoryInterface $historyRepository
+        OrderStatusHistoryRepositoryInterface $historyRepository,
+        PaymentVerification $paymentVerification
     ) {
         $this->request = $request;
         $this->jsonFactory = $jsonFactory;
@@ -175,6 +188,7 @@ class Webhook implements HttpPostActionInterface, CsrfAwareActionInterface
         $this->paymentConfirmation = $paymentConfirmation;
         $this->paidCancelledOrder = $paidCancelledOrder;
         $this->historyRepository = $historyRepository;
+        $this->paymentVerification = $paymentVerification;
     }
 
     /**
@@ -232,9 +246,9 @@ class Webhook implements HttpPostActionInterface, CsrfAwareActionInterface
             }
 
             $result->setData(['status' => 'ok']);
-        } catch (OrderBusyException $e) {
+        } catch (OrderBusyException | PaymongoUnavailableException $e) {
             // Not marked processed: PayMongo delivers the event again later.
-            $this->logger->warning('Webhook: order busy, PayMongo asked to retry', ['error' => $e->getMessage()]);
+            $this->logger->warning('Webhook: not processed, PayMongo asked to retry', ['error' => $e->getMessage()]);
             $result->setHttpResponseCode(503);
             $result->setData(['status' => 'retry']);
         } catch (\Exception $e) {
@@ -445,12 +459,39 @@ class Webhook implements HttpPostActionInterface, CsrfAwareActionInterface
             'payment_id' => $paymentId,
         ]);
 
+        $taken = $this->extractAmountTaken($eventData, $eventType);
+
         $this->withOrderLock($incrementId, $eventType, fn () => $this->processPaymentPaid(
             $incrementId,
             $paymentId,
             $this->extractPaymentIntentId($eventData, $eventType),
-            $eventType === 'checkout_session.payment.paid' ? ($eventData['id'] ?? null) : null
+            $eventType === 'checkout_session.payment.paid' ? ($eventData['id'] ?? null) : null,
+            $taken['amount'],
+            $taken['currency']
         ));
+    }
+
+    /**
+     * The amount and currency a payment.paid / checkout_session.payment.paid event reports taken.
+     *
+     * A payment.paid event is the Payment itself. A checkout session event lists its payments and
+     * its payment intent, whose amount is the one authorised when no payment is paid yet
+     * (Authorize Only).
+     *
+     * @param array $eventData
+     * @param string $eventType
+     * @return array{amount: ?int, currency: ?string}
+     */
+    private function extractAmountTaken(array $eventData, string $eventType): array
+    {
+        if ($eventType === 'payment.paid') {
+            return $this->paymentConfirmation->amountTaken([$eventData], []);
+        }
+
+        return $this->paymentConfirmation->amountTaken(
+            $eventData['attributes']['payments'] ?? [],
+            $eventData['attributes']['payment_intent']['attributes'] ?? []
+        );
     }
 
     /**
@@ -493,22 +534,30 @@ class Webhook implements HttpPostActionInterface, CsrfAwareActionInterface
      * confirmation email to the customer. A late payment.paid could likewise move a
      * cancelled order to Processing.
      *
-     * An event for another checkout is ignored entirely: PayMongo sends every store's webhooks
-     * to every store on the account, and another installation can have an order with this
-     * number. A payment for an order that is already cancelled raises the admin alert
-     * (PaidCancelledOrder) (PYM-32).
+     * The event must be about this order's own PayMongo checkout (PaymentVerification), or it is
+     * ignored entirely: PayMongo sends every site's webhooks to every site on the account, and
+     * another installation can have an order with this number. An order not paid with PayMongo,
+     * or with no PayMongo checkout stored, is never confirmed from a webhook. A payment that is
+     * not the order's grand total puts the order on hold instead of confirming it, and an Authorize
+     * Only card hold is then never captured; an event that leaves the amount out is checked with
+     * PayMongo first (askAmountTaken()). A payment for an order that is already cancelled raises
+     * the admin alert (PaidCancelledOrder) (PYM-32).
      *
      * @param string $incrementId
      * @param string|null $paymentId PayMongo payment ID (pay_...), or null if not resolvable
      * @param string|null $eventIntentId The payment intent the event is about, if it names one
      * @param string|null $eventSessionId The checkout session the event is about, if it names one
+     * @param int|null $amount Amount the event reports taken, in centavos
+     * @param string|null $currency Currency the event reports for it
      * @return void
      */
     private function processPaymentPaid(
         string $incrementId,
         ?string $paymentId,
         ?string $eventIntentId = null,
-        ?string $eventSessionId = null
+        ?string $eventSessionId = null,
+        ?int $amount = null,
+        ?string $currency = null
     ): void {
         $orderCollection = $this->orderCollectionFactory->create();
         $orderCollection->addFieldToFilter('increment_id', $incrementId);
@@ -521,17 +570,20 @@ class Webhook implements HttpPostActionInterface, CsrfAwareActionInterface
             return;
         }
 
-        // Another store on the same PayMongo account can have an order with this number. Its
-        // payment must not confirm, invoice or give a payment ID to this one (PYM-32).
-        if (!$this->isForOrder($order, $eventIntentId, $eventSessionId)) {
-            $this->logger->info('Webhook: payment for another checkout with this order number, ignored', [
+        // Another site on the same PayMongo account can have an order with this number. Its
+        // payment must not confirm, invoice or give a payment ID to this one.
+        $match = $this->matchCheckout($order, $eventIntentId, $eventSessionId);
+        if ($match === null) {
+            $this->logger->info('Webhook: payment not for this order\'s PayMongo checkout, ignored', [
                 'order_id' => $order->getIncrementId(),
                 'payment_id' => $paymentId,
+                'event_intent_id' => $eventIntentId,
+                'event_session_id' => $eventSessionId,
             ]);
             return;
         }
 
-        $adopted = $this->adoptCheckout($order, $eventIntentId, $eventSessionId);
+        $adopted = $this->adoptCheckout($order, $match['intent'], $match['session']);
 
         // A stored payment ID is never replaced. PayMongo sends every webhook to every store
         // on the account, so another store's payment can carry this order's number, and
@@ -578,7 +630,35 @@ class Webhook implements HttpPostActionInterface, CsrfAwareActionInterface
             return;
         }
 
+        if ($amount === null || $currency === null) {
+            $taken = $this->askAmountTaken($order, $match);
+            if ($taken === null) {
+                if ($backfilled || $adopted) {
+                    $this->orderRepository->save($order);
+                }
+                return;
+            }
+            ['amount' => $amount, 'currency' => $currency] = $taken;
+        }
+
         $isAuthorizeOnly = $this->captureMode->isAuthorizeOnly($order);
+
+        if (!$this->paymentVerification->amountMatches($order, $amount, $currency)) {
+            // An Authorize Only card is only held, not charged yet, so it is held back from capture.
+            if ($isAuthorizeOnly) {
+                $storedIntentId = (string) $payment->getAdditionalInformation('paymongo_payment_intent_id');
+                $this->paymentVerification->holdForAuthorisationMismatch(
+                    $order,
+                    $amount,
+                    $currency,
+                    $match['intent'] ?: ($storedIntentId ?: null)
+                );
+            } else {
+                $this->paymentVerification->holdForMismatch($order, $amount, $currency, $paymentId ?: $match['intent']);
+            }
+            $this->orderRepository->save($order);
+            return;
+        }
 
         $order->setState(Order::STATE_PROCESSING);
         $order->setStatus(Order::STATE_PROCESSING);
@@ -691,7 +771,7 @@ class Webhook implements HttpPostActionInterface, CsrfAwareActionInterface
         }
 
         if (!in_array($order->getState(), PaymentConfirmation::AWAITING_PAYMENT_STATES, true)
-            || !$this->isForOrder($order, $eventIntentId, null)
+            || $this->matchCheckout($order, $eventIntentId, null) === null
         ) {
             $this->logger->info('Webhook payment.failed: order not awaiting payment, or another checkout, ignored', [
                 'order_id' => $order->getIncrementId(),
@@ -763,48 +843,92 @@ class Webhook implements HttpPostActionInterface, CsrfAwareActionInterface
     }
 
     /**
-     * Whether a webhook event is about this order's own checkout.
+     * Ask PayMongo what was taken, for an event that does not say.
      *
-     * PayMongo sends every store's webhooks to every store on the account, and two
-     * installations can have an order with the same number. The event's payment intent or
-     * checkout session must match one stored on the order: the current one, or one opened
-     * before it (CheckoutStart::PREVIOUS_CHECKOUTS_KEY). An order with neither stored, or an
-     * event naming neither, cannot be checked and counts as a match, so a real problem is
-     * never hidden.
+     * The order's own checkout (the intent the event matched, else its session) is asked, as the
+     * customer's return and Refresh do. A paid order must not go on hold just because an event left
+     * the amount out. Null when PayMongo does not confirm the payment: the order then stays awaiting
+     * payment, for the customer's return or Refresh from PayMongo to confirm.
+     *
+     * The event is left unprocessed, for PayMongo to deliver again, when PayMongo cannot be asked,
+     * is still finishing the payment (STILL_PROCESSING_STATUSES), or confirms it without saying how
+     * much was taken. Answering those with success would end PayMongo's retries, and the order
+     * would then wait for the customer's return or a Refresh from PayMongo.
+     *
+     * @param Order $order
+     * @param array $match The event's IDs that are the order's own (matchCheckout())
+     * @return array|null ['amount' => int, 'currency' => string]
+     * @throws PaymongoUnavailableException when PayMongo cannot be asked, or cannot answer yet
+     */
+    private function askAmountTaken(Order $order, array $match): ?array
+    {
+        $storeId = (int) $order->getStoreId();
+
+        try {
+            $result = $match['intent'] !== null
+                ? $this->paymentConfirmation->checkPaymentIntent($match['intent'], $storeId)
+                : $this->paymentConfirmation->checkCheckoutSession((string) $match['session'], $storeId);
+        } catch (\Exception $e) {
+            throw new PaymongoUnavailableException(sprintf(
+                'Order %s: event has no amount and PayMongo could not be asked (%s)',
+                $order->getIncrementId(),
+                $e->getMessage()
+            ), 0, $e);
+        }
+
+        if (!$result['confirmed']
+            && in_array($result['pi_status'] ?? null, self::STILL_PROCESSING_STATUSES, true)
+        ) {
+            throw new PaymongoUnavailableException(sprintf(
+                'Order %s: event has no amount and PayMongo is still processing the payment (%s)',
+                $order->getIncrementId(),
+                $result['pi_status']
+            ));
+        }
+
+        if (!$result['confirmed']) {
+            $this->logger->warning('Webhook: event has no amount and PayMongo does not confirm the payment', [
+                'order_id' => $order->getIncrementId(),
+                'status' => $result['status'],
+            ]);
+            return null;
+        }
+
+        if ($result['amount'] === null || $result['currency'] === null) {
+            throw new PaymongoUnavailableException(sprintf(
+                'Order %s: event has no amount and PayMongo confirms the payment without one yet',
+                $order->getIncrementId()
+            ));
+        }
+
+        return ['amount' => $result['amount'], 'currency' => $result['currency']];
+    }
+
+    /**
+     * The checkout IDs an event names that are this order's own, or null if it is not this
+     * order's payment: the order was not paid with PayMongo, or the event is not about a checkout
+     * stored on it (PaymentVerification::matchCheckout()).
      *
      * @param Order $order
      * @param string|null $eventIntentId
      * @param string|null $eventSessionId
-     * @return bool
+     * @return array{intent: ?string, session: ?string}|null
      */
-    private function isForOrder(Order $order, ?string $eventIntentId, ?string $eventSessionId): bool
+    private function matchCheckout(Order $order, ?string $eventIntentId, ?string $eventSessionId): ?array
     {
-        $payment = $order->getPayment();
-        $intents = [(string) $payment?->getAdditionalInformation('paymongo_payment_intent_id')];
-        $sessions = [(string) $payment?->getAdditionalInformation('paymongo_checkout_session_id')];
-        // A payment can complete on a page opened before the current one (CheckoutStart).
-        foreach ((array) ($payment?->getAdditionalInformation(CheckoutStart::PREVIOUS_CHECKOUTS_KEY) ?? []) as $old) {
-            $intents[] = (string) ($old['intent'] ?? '');
-            $sessions[] = (string) ($old['session'] ?? '');
-        }
-        $intents = array_filter($intents);
-        $sessions = array_filter($sessions);
-
-        if ($eventIntentId !== null && $intents !== []) {
-            return in_array($eventIntentId, $intents, true);
-        }
-        if ($eventSessionId !== null && $sessions !== []) {
-            return in_array($eventSessionId, $sessions, true);
+        if (!$this->paymentVerification->isPaymongoOrder($order)) {
+            return null;
         }
 
-        return true;
+        return $this->paymentVerification->matchCheckout($order, $eventIntentId, $eventSessionId);
     }
 
     /**
      * Make the checkout an event is about the order's current one, if it was an earlier one.
      *
      * The payment was completed on a page opened before the current one, so that page's intent
-     * and session are the ones a capture, a refund or the alert must use. The caller saves.
+     * and session are the ones a capture, a refund or the alert must use. Only IDs already stored
+     * on the order (matchCheckout()) are passed in. The caller saves.
      *
      * @param Order $order
      * @param string|null $eventIntentId

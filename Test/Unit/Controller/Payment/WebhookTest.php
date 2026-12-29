@@ -10,13 +10,16 @@ use PayMongo\Payment\Helper\Config;
 use PayMongo\Payment\Logger\Logger;
 use PayMongo\Payment\Model\Order\CaptureMode;
 use PayMongo\Payment\Model\Order\PaidCancelledOrder;
+use PayMongo\Payment\Model\Order\PaymentCapture;
 use PayMongo\Payment\Model\Order\PaymentConfirmation;
 use PayMongo\Payment\Model\Order\PaymentReference;
+use PayMongo\Payment\Model\Order\PaymentVerification;
 use Magento\Framework\App\RequestInterface;
 use Magento\Framework\App\ResourceConnection;
 use Magento\Framework\Controller\Result\JsonFactory;
 use Magento\Framework\DB\TransactionFactory;
 use Magento\Framework\Lock\LockManagerInterface;
+use Magento\Framework\Notification\NotifierInterface;
 use Magento\Framework\Serialize\Serializer\Json;
 use Magento\Sales\Api\OrderRepositoryInterface;
 use Magento\Sales\Api\OrderStatusHistoryRepositoryInterface;
@@ -39,6 +42,9 @@ use PHPUnit\Framework\TestCase;
  * which payment a webhook names: the paid one, never a declined attempt before it (PYM-31).
  * And a declined attempt: it no longer cancels the order, and a payment for an order that is
  * already cancelled alerts the admin, but only for this store's own checkout (PYM-32).
+ * And which payments may confirm an order at all: only one for the order's own stored PayMongo
+ * checkout, on an order paid with PayMongo, for the order's grand total. Anything else is
+ * ignored, or, for a different amount, puts the order on hold.
  *
  * @package   PayMongo\Payment
  * @author    DevTeam <support@devteam.com>
@@ -74,6 +80,12 @@ class WebhookTest extends TestCase
     /** @var OrderStatusHistoryRepositoryInterface A stub unless a test replaces it with a mock */
     private OrderStatusHistoryRepositoryInterface $historyRepository;
 
+    /** @var NotifierInterface A stub unless a test replaces it with a mock */
+    private NotifierInterface $notifier;
+
+    /** @var PaymongoClient PayMongo's API, a stub unless a test sets what it answers */
+    private PaymongoClient $client;
+
     /**
      * @return void
      */
@@ -87,6 +99,8 @@ class WebhookTest extends TestCase
         $this->logger = $this->createStub(Logger::class);
         $this->paidCancelledOrder = $this->createStub(PaidCancelledOrder::class);
         $this->historyRepository = $this->createStub(OrderStatusHistoryRepositoryInterface::class);
+        $this->notifier = $this->createStub(NotifierInterface::class);
+        $this->client = $this->createStub(PaymongoClient::class);
     }
 
     /**
@@ -109,9 +123,10 @@ class WebhookTest extends TestCase
             $this->logger,
             $this->createStub(PaymentReference::class),
             $this->captureMode,
-            new PaymentConfirmation($this->createStub(PaymongoClient::class)),
+            new PaymentConfirmation($this->client),
             $this->paidCancelledOrder,
-            $this->historyRepository
+            $this->historyRepository,
+            new PaymentVerification($this->notifier, $this->createStub(Logger::class))
         );
     }
 
@@ -138,12 +153,12 @@ class WebhookTest extends TestCase
     #[DataProvider('settledStates')]
     public function testOrderNoLongerAwaitingPaymentIsNotConfirmedAgain(string $state): void
     {
-        $order = $this->givenOrder($state, null);
+        $order = $this->givenOrder($state, null, 'pi_7');
         $this->expectNotConfirmedAgain($order);
         $this->expectPaymentIdSaved('pay_7');
         $this->orderRepository->expects($this->once())->method('save')->with($order);
 
-        $this->processPaymentPaid('pay_7');
+        $this->processPaymentPaid('pay_7', 'pi_7');
     }
 
     /**
@@ -153,24 +168,23 @@ class WebhookTest extends TestCase
      */
     public function testNothingIsSavedWhenThePaymentIdIsAlreadyStored(): void
     {
-        $order = $this->givenOrder(Order::STATE_COMPLETE, 'pay_7');
+        $order = $this->givenOrder(Order::STATE_COMPLETE, 'pay_7', 'pi_7');
         $this->expectNotConfirmedAgain($order);
         $this->payment->expects($this->never())->method('setAdditionalInformation');
         $this->orderRepository->expects($this->never())->method('save');
 
-        $this->processPaymentPaid('pay_7');
+        $this->processPaymentPaid('pay_7', 'pi_7');
     }
 
     /**
-     * A stored payment ID is never replaced. Another store on the same PayMongo account can
-     * send a payment with this order's number, and overwriting the ID would point this
-     * order's refunds at that payment. The mismatch is logged.
+     * A stored payment ID is never replaced, even by a later payment on the order's own checkout:
+     * refunds keep going to the payment the order was confirmed with. The mismatch is logged.
      *
      * @return void
      */
     public function testADifferentStoredPaymentIdIsNotOverwritten(): void
     {
-        $order = $this->givenOrder(Order::STATE_COMPLETE, 'pay_this_store');
+        $order = $this->givenOrder(Order::STATE_COMPLETE, 'pay_this_store', 'pi_7');
         $this->expectNotConfirmedAgain($order);
         $this->payment->expects($this->never())->method('setAdditionalInformation');
         $this->orderRepository->expects($this->never())->method('save');
@@ -183,7 +197,7 @@ class WebhookTest extends TestCase
             }
         );
 
-        $this->processPaymentPaid('pay_other_store');
+        $this->processPaymentPaid('pay_other_store', 'pi_7');
 
         $mismatch = $logged['Webhook: order already has a different PayMongo payment ID, kept it'] ?? null;
         $this->assertSame(
@@ -200,7 +214,7 @@ class WebhookTest extends TestCase
      */
     public function testPaymentForACancelledOrderIsLoggedAsAWarning(): void
     {
-        $order = $this->givenOrder(Order::STATE_CANCELED, null);
+        $order = $this->givenOrder(Order::STATE_CANCELED, null, 'pi_7');
         $this->expectNotConfirmedAgain($order);
         $this->expectPaymentIdSaved('pay_7');
         $this->orderRepository->expects($this->once())->method('save')->with($order);
@@ -211,7 +225,7 @@ class WebhookTest extends TestCase
             $this->callback(static fn (array $context): bool => $context['payment_id'] === 'pay_7')
         );
 
-        $this->processPaymentPaid('pay_7');
+        $this->processPaymentPaid('pay_7', 'pi_7');
     }
 
     /**
@@ -235,7 +249,7 @@ class WebhookTest extends TestCase
     #[DataProvider('awaitingStates')]
     public function testOrderAwaitingPaymentIsConfirmed(string $state): void
     {
-        $order = $this->givenOrder($state, null);
+        $order = $this->givenOrder($state, null, 'pi_7');
         $this->expectPaymentIdSaved('pay_7');
         $this->captureMode->expects($this->once())->method('isAuthorizeOnly')->with($order)->willReturn(true);
 
@@ -245,7 +259,7 @@ class WebhookTest extends TestCase
         $this->orderRepository->expects($this->once())->method('save')->with($order);
         $this->orderSender->expects($this->once())->method('send')->with($order);
 
-        $this->processPaymentPaid('pay_7');
+        $this->processPaymentPaid('pay_7', 'pi_7');
     }
 
     /**
@@ -461,6 +475,368 @@ class WebhookTest extends TestCase
     }
 
     /**
+     * A webhook never confirms an order with no PayMongo checkout stored on it: there is nothing
+     * to show the payment is this order's, and another site on the account can have an order
+     * with this number.
+     *
+     * @return void
+     */
+    public function testOrderWithNoStoredCheckoutIsNotConfirmed(): void
+    {
+        $order = $this->givenOrder(Order::STATE_PENDING_PAYMENT, null);
+        $this->expectNotConfirmedAgain($order);
+        $this->payment->expects($this->never())->method('setAdditionalInformation');
+        $this->orderRepository->expects($this->never())->method('save');
+
+        $this->processPaymentPaid('pay_other_site', 'pi_other_site');
+    }
+
+    /**
+     * An event naming no payment intent or checkout session cannot be checked, so it is ignored.
+     *
+     * @return void
+     */
+    public function testEventNamingNoCheckoutIsIgnored(): void
+    {
+        $order = $this->givenOrder(Order::STATE_PENDING_PAYMENT, null, 'pi_7');
+        $this->expectNotConfirmedAgain($order);
+        $this->payment->expects($this->never())->method('setAdditionalInformation');
+        $this->orderRepository->expects($this->never())->method('save');
+
+        $this->processPaymentPaid('pay_7');
+    }
+
+    /**
+     * An order placed with another payment method (bank transfer, cash on delivery) is never
+     * marked paid by a PayMongo webhook.
+     *
+     * @return void
+     */
+    public function testOrderNotPaidWithPayMongoIsIgnored(): void
+    {
+        $order = $this->givenOrder(Order::STATE_NEW, null, 'pi_7', [], 'checkmo');
+        $this->expectNotConfirmedAgain($order);
+        $this->payment->expects($this->never())->method('setAdditionalInformation');
+        $this->orderRepository->expects($this->never())->method('save');
+
+        $this->processPaymentPaid('pay_7', 'pi_7');
+    }
+
+    /**
+     * Only checkout IDs already stored on the order are written to it: a session the order does
+     * not know is not stored, even when the event's payment intent is the order's.
+     *
+     * @return void
+     */
+    public function testUnknownCheckoutSessionIsNotStored(): void
+    {
+        $order = $this->givenOrder(Order::STATE_PENDING_PAYMENT, null, 'pi_7');
+        $this->expectPaymentIdSaved('pay_7');
+        $this->captureMode->expects($this->once())->method('isAuthorizeOnly')->willReturn(true);
+        $order->expects($this->once())->method('setState')->with(Order::STATE_PROCESSING);
+        $this->orderRepository->expects($this->once())->method('save')->with($order);
+        $this->orderSender->expects($this->once())->method('send')->with($order);
+        $this->invoiceService->expects($this->never())->method('prepareInvoice');
+
+        $this->processPaymentPaid('pay_7', 'pi_7', 100000, 'PHP', 'cs_unknown');
+    }
+
+    /**
+     * @return array<string, array{?int, ?string}>
+     */
+    public static function mismatchedPayments(): array
+    {
+        return [
+            'less than the total'  => [90000, 'PHP'],
+            'more than the total'  => [110000, 'PHP'],
+            'another currency'     => [100000, 'USD'],
+        ];
+    }
+
+    /**
+     * A payment on the order's own checkout that is not its grand total puts the order on hold
+     * and alerts the admin. It is not confirmed, invoiced or emailed.
+     *
+     * @param int|null $amount
+     * @param string|null $currency
+     * @return void
+     */
+    #[DataProvider('mismatchedPayments')]
+    public function testPaymentNotMatchingTheTotalPutsTheOrderOnHold(?int $amount, ?string $currency): void
+    {
+        $order = $this->givenOrder(Order::STATE_PENDING_PAYMENT, null, 'pi_7');
+        $this->expectPaymentIdSavedAndMismatchRecorded('pay_7');
+        $order->expects($this->once())->method('hold');
+        $order->expects($this->never())->method('setState');
+        $order->expects($this->once())->method('addCommentToStatusHistory')->with($this->callback(
+            static fn ($comment): bool => str_contains((string) $comment, 'ACTION NEEDED')
+                && str_contains((string) $comment, 'pay_7')
+                && str_contains((string) $comment, 'PHP 1,000.00')
+        ));
+        $this->notifier = $this->createMock(NotifierInterface::class);
+        $this->notifier->expects($this->once())->method('addCritical');
+        $this->captureMode->expects($this->once())->method('isAuthorizeOnly')->willReturn(false);
+        $this->invoiceService->expects($this->never())->method('prepareInvoice');
+        $this->orderSender->expects($this->never())->method('send');
+        $this->orderRepository->expects($this->once())->method('save')->with($order);
+
+        $this->processPaymentPaid('pay_7', 'pi_7', $amount, $currency);
+    }
+
+    /**
+     * An Authorize Only card held for a different amount from the order total is not a payment yet.
+     * The order is held as an authorised order (Processing, so removing the hold does not send it back
+     * to Pending Payment), its capture is recorded as not done with the card still held, so nothing
+     * captures it later, and the comment says to cancel rather than refund.
+     *
+     * @return void
+     */
+    public function testCardHoldNotMatchingTheTotalIsHeldAndNeverCaptured(): void
+    {
+        $order = $this->givenOrder(Order::STATE_PENDING_PAYMENT, null, 'pi_7');
+        $saved = [];
+        $this->payment->expects($this->atLeastOnce())->method('setAdditionalInformation')
+            ->willReturnCallback(function (string $key, $value) use (&$saved) {
+                $saved[$key] = $value;
+                return $this->payment;
+            });
+        $this->captureMode->expects($this->once())->method('isAuthorizeOnly')->willReturn(true);
+        $order->expects($this->once())->method('setState')->with(Order::STATE_PROCESSING);
+        $order->expects($this->once())->method('setStatus')->with(Order::STATE_PROCESSING);
+        $order->expects($this->once())->method('hold');
+        $order->expects($this->once())->method('addCommentToStatusHistory')->with($this->callback(
+            static fn ($comment): bool => str_contains((string) $comment, 'PayMongo authorised PHP 900.00')
+                && str_contains((string) $comment, 'pi_7')
+                && str_contains((string) $comment, 'remove the hold, then cancel the order to release the card')
+                && !str_contains((string) $comment, 'refund')
+        ));
+        $this->notifier = $this->createMock(NotifierInterface::class);
+        $this->notifier->expects($this->once())->method('addCritical');
+        $this->invoiceService->expects($this->never())->method('prepareInvoice');
+        $this->orderSender->expects($this->never())->method('send');
+        $this->orderRepository->expects($this->once())->method('save')->with($order);
+
+        $this->processPaymentPaid('pay_7', 'pi_7', 90000, 'PHP');
+
+        $this->assertSame(PaymentCapture::RESULT_NOT_CAPTURED, $saved[PaymentCapture::RESULT_KEY] ?? null);
+        $this->assertSame(PaymentCapture::HELD_STATUS, $saved[PaymentCapture::STATUS_KEY] ?? null);
+        $this->assertSame('pi_7:90000:PHP', $saved[PaymentVerification::MISMATCH_KEY] ?? null);
+    }
+
+    /**
+     * An event that leaves the amount out does not put a paid order on hold: PayMongo is asked
+     * about the order's own payment intent, and a payment of the order's total confirms it.
+     *
+     * @return void
+     */
+    public function testMissingAmountIsAskedOfPayMongo(): void
+    {
+        $this->client = $this->createMock(PaymongoClient::class);
+        $this->client->expects($this->once())->method('retrievePaymentIntent')->with('pi_7')->willReturn(
+            ['data' => ['attributes' => [
+                'status' => 'succeeded', 'capture_type' => 'automatic', 'amount' => 100000, 'currency' => 'PHP',
+            ]]]
+        );
+        $order = $this->givenOrder(Order::STATE_PENDING_PAYMENT, null, 'pi_7');
+        $this->expectPaymentIdSaved('pay_7');
+        $this->captureMode->expects($this->once())->method('isAuthorizeOnly')->willReturn(true);
+        $order->expects($this->never())->method('hold');
+        $order->expects($this->once())->method('setState')->with(Order::STATE_PROCESSING);
+        $this->orderRepository->expects($this->once())->method('save')->with($order);
+        $this->orderSender->expects($this->once())->method('send')->with($order);
+        $this->invoiceService->expects($this->never())->method('prepareInvoice');
+
+        $this->processPaymentPaid('pay_7', 'pi_7', null, null);
+    }
+
+    /**
+     * When PayMongo, asked about an event with no amount, reports a different one, the order is held.
+     *
+     * @return void
+     */
+    public function testMissingAmountThatPayMongoReportsDifferentlyPutsTheOrderOnHold(): void
+    {
+        $this->client = $this->createStub(PaymongoClient::class);
+        $this->client->method('retrievePaymentIntent')->willReturn(
+            ['data' => ['attributes' => ['status' => 'succeeded', 'amount' => 1000, 'currency' => 'PHP']]]
+        );
+        $order = $this->givenOrder(Order::STATE_PENDING_PAYMENT, null, 'pi_7');
+        $this->expectPaymentIdSavedAndMismatchRecorded('pay_7');
+        $order->expects($this->once())->method('hold');
+        $order->expects($this->never())->method('setState');
+        $this->captureMode->expects($this->once())->method('isAuthorizeOnly')->willReturn(false);
+        $this->orderRepository->expects($this->once())->method('save')->with($order);
+        $this->orderSender->expects($this->never())->method('send');
+        $this->invoiceService->expects($this->never())->method('prepareInvoice');
+
+        $this->processPaymentPaid('pay_7', 'pi_7', null, null);
+    }
+
+    /**
+     * When PayMongo does not confirm the payment (the attempt failed), the order is neither confirmed
+     * nor held: it stays awaiting payment for the customer's return or Refresh. The payment ID from
+     * the order's own checkout is still saved.
+     *
+     * @return void
+     */
+    public function testMissingAmountPayMongoDoesNotConfirmLeavesTheOrderOpen(): void
+    {
+        $this->client = $this->createStub(PaymongoClient::class);
+        $this->client->method('retrievePaymentIntent')->willReturn(
+            ['data' => ['attributes' => ['status' => 'awaiting_payment_method', 'amount' => 100000]]]
+        );
+        $order = $this->givenOrder(Order::STATE_PENDING_PAYMENT, null, 'pi_7');
+        $this->expectPaymentIdSaved('pay_7');
+        $order->expects($this->never())->method('hold');
+        $this->expectNotConfirmedAgain($order);
+        $this->orderRepository->expects($this->once())->method('save')->with($order);
+
+        $this->processPaymentPaid('pay_7', 'pi_7', null, null);
+    }
+
+    /**
+     * When PayMongo cannot be asked about an event with no amount, nothing is saved and the event is
+     * left unprocessed (the webhook answers 503), so PayMongo delivers it again.
+     *
+     * @return void
+     */
+    public function testMissingAmountWhilePayMongoIsUnreachableIsRetried(): void
+    {
+        $this->client = $this->createStub(PaymongoClient::class);
+        $this->client->method('retrievePaymentIntent')->willThrowException(new \RuntimeException('timeout'));
+        $order = $this->givenOrder(Order::STATE_PENDING_PAYMENT, null, 'pi_7');
+        $order->expects($this->never())->method('hold');
+        $this->expectNotConfirmedAgain($order);
+        // Set on the order in memory only: it is never saved, and the retried event sets it again.
+        $this->payment->expects($this->once())->method('setAdditionalInformation')
+            ->with('paymongo_payment_id', 'pay_7');
+        $this->orderRepository->expects($this->never())->method('save');
+
+        $this->expectException(\PayMongo\Payment\Model\Order\PaymongoUnavailableException::class);
+
+        $this->processPaymentPaid('pay_7', 'pi_7', null, null);
+    }
+
+    /**
+     * What PayMongo can answer, just after sending a paid event without an amount, while it is
+     * still finishing the payment.
+     *
+     * @return array<string, array{array<string, mixed>}>
+     */
+    public static function answersNotFinishedYet(): array
+    {
+        return [
+            'still processing'                 => [['status' => 'processing', 'amount' => 100000]],
+            'still awaiting the next action'   => [['status' => 'awaiting_next_action', 'amount' => 100000]],
+            'paid, without saying how much'    => [['status' => 'succeeded', 'capture_type' => 'manual']],
+        ];
+    }
+
+    /**
+     * An event with no amount, about a payment PayMongo is still finishing or has not yet recorded
+     * an amount for, is left unprocessed (the webhook answers 503) so PayMongo delivers it again,
+     * instead of being acknowledged and leaving the order waiting for the customer's return.
+     *
+     * @param array<string, mixed> $intent The payment intent's attributes
+     * @return void
+     */
+    #[DataProvider('answersNotFinishedYet')]
+    public function testMissingAmountWhilePayMongoIsNotFinishedIsRetried(array $intent): void
+    {
+        $this->client = $this->createStub(PaymongoClient::class);
+        $this->client->method('retrievePaymentIntent')->willReturn(['data' => ['attributes' => $intent]]);
+        $order = $this->givenOrder(Order::STATE_PENDING_PAYMENT, null, 'pi_7');
+        $order->expects($this->never())->method('hold');
+        $this->expectNotConfirmedAgain($order);
+        $this->payment->expects($this->once())->method('setAdditionalInformation')
+            ->with('paymongo_payment_id', 'pay_7');
+        $this->orderRepository->expects($this->never())->method('save');
+
+        $this->expectException(\PayMongo\Payment\Model\Order\PaymongoUnavailableException::class);
+
+        $this->processPaymentPaid('pay_7', 'pi_7', null, null);
+    }
+
+    /**
+     * A declined attempt on an order with no PayMongo checkout stored changes nothing.
+     *
+     * @return void
+     */
+    public function testDeclinedAttemptOnAnOrderWithNoStoredCheckoutIsIgnored(): void
+    {
+        $order = $this->givenOrder(Order::STATE_PENDING_PAYMENT, null);
+        $order->expects($this->never())->method('addCommentToStatusHistory');
+        $this->orderRepository->expects($this->never())->method('save');
+        $this->expectNoPaymentProcessing();
+
+        $this->processPaymentFailed('pi_other_site', 'Declined.');
+    }
+
+    /**
+     * The amount a webhook reports: a payment.paid event's own, a checkout session's paid
+     * payment's, or, with no paid payment (a card held under Authorize Only), the amount its
+     * payment intent authorised.
+     *
+     * @return array<string, array{array<string, mixed>, string, array{amount: ?int, currency: ?string}}>
+     */
+    public static function reportedAmounts(): array
+    {
+        return [
+            'payment.paid' => [
+                ['id' => 'pay_7', 'attributes' => ['status' => 'paid', 'amount' => 100000, 'currency' => 'PHP']],
+                'payment.paid',
+                ['amount' => 100000, 'currency' => 'PHP'],
+            ],
+            'checkout session, paid payment' => [
+                ['id' => 'cs_7', 'attributes' => [
+                    'payments' => [
+                        ['id' => 'pay_declined', 'attributes' => [
+                            'status' => 'failed', 'amount' => 1, 'currency' => 'PHP',
+                        ]],
+                        ['id' => 'pay_7', 'attributes' => [
+                            'status' => 'paid', 'amount' => 100000, 'currency' => 'PHP',
+                        ]],
+                    ],
+                    'payment_intent' => ['id' => 'pi_7', 'attributes' => ['amount' => 5, 'currency' => 'PHP']],
+                ]],
+                'checkout_session.payment.paid',
+                ['amount' => 100000, 'currency' => 'PHP'],
+            ],
+            'checkout session, card held' => [
+                ['id' => 'cs_7', 'attributes' => [
+                    'payments' => [],
+                    'payment_intent' => ['id' => 'pi_7', 'attributes' => ['amount' => 100000, 'currency' => 'PHP']],
+                ]],
+                'checkout_session.payment.paid',
+                ['amount' => 100000, 'currency' => 'PHP'],
+            ],
+            'nothing reported' => [
+                ['id' => 'cs_7', 'attributes' => []],
+                'checkout_session.payment.paid',
+                ['amount' => null, 'currency' => null],
+            ],
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $eventData
+     * @param string $eventType
+     * @param array{amount: ?int, currency: ?string} $expected
+     * @return void
+     */
+    #[DataProvider('reportedAmounts')]
+    #[AllowMockObjectsWithoutExpectations]
+    public function testWebhookReportsTheAmountTaken(array $eventData, string $eventType, array $expected): void
+    {
+        $controller = $this->controller();
+
+        $this->assertSame(
+            $expected,
+            (new \ReflectionMethod($controller, 'extractAmountTaken'))->invoke($controller, $eventData, $eventType)
+        );
+    }
+
+    /**
      * @param array<string, mixed> $eventData
      * @param string $eventType
      * @return string|null
@@ -503,6 +879,25 @@ class WebhookTest extends TestCase
     }
 
     /**
+     * A held order saves the payment's ID, and records the mismatch so it is reported only once.
+     *
+     * @param string $paymentId
+     * @return void
+     */
+    private function expectPaymentIdSavedAndMismatchRecorded(string $paymentId): void
+    {
+        $this->payment->expects($this->exactly(2))->method('setAdditionalInformation')
+            ->willReturnCallback(function (string $key, $value) use ($paymentId) {
+                $this->assertTrue(
+                    ($key === 'paymongo_payment_id' && $value === $paymentId)
+                    || $key === PaymentVerification::MISMATCH_KEY,
+                    'Unexpected additional information: ' . $key
+                );
+                return $this->payment;
+            });
+    }
+
+    /**
      * @param string $paymentId
      * @return void
      */
@@ -513,19 +908,24 @@ class WebhookTest extends TestCase
     }
 
     /**
+     * An order for PHP 1,000.00, paid with PayMongo unless another method is given.
+     *
      * @param string $state
      * @param string|null $storedPaymentId PayMongo payment ID already on the order, if any
      * @param string|null $storedIntentId PayMongo payment intent ID on the order, if any
      * @param array<int, array<string, string>> $previousCheckouts Pages opened before the current one
+     * @param string $method The order's payment method
      * @return Order&MockObject
      */
     private function givenOrder(
         string $state,
         ?string $storedPaymentId,
         ?string $storedIntentId = null,
-        array $previousCheckouts = []
+        array $previousCheckouts = [],
+        string $method = 'paymongo_card'
     ): Order {
         $payment = $this->createMock(Payment::class);
+        $payment->method('getMethod')->willReturn($method);
         $payment->method('getAdditionalInformation')->willReturnMap([
             ['paymongo_payment_id', $storedPaymentId],
             ['paymongo_payment_intent_id', $storedIntentId],
@@ -539,6 +939,9 @@ class WebhookTest extends TestCase
         $order->method('getIncrementId')->willReturn('000000007');
         $order->method('getState')->willReturn($state);
         $order->method('getPayment')->willReturn($payment);
+        $order->method('getGrandTotal')->willReturn(1000.00);
+        $order->method('getOrderCurrencyCode')->willReturn('PHP');
+        $order->method('canHold')->willReturn(true);
 
         $collection = $this->createStub(Collection::class);
         $collection->method('addFieldToFilter')->willReturnSelf();
@@ -549,17 +952,26 @@ class WebhookTest extends TestCase
     }
 
     /**
-     * Run the handler the webhook calls once it holds the order's lock.
+     * Run the handler the webhook calls once it holds the order's lock. The payment is for the
+     * order's total unless another amount is given.
      *
      * @param string|null $paymentId
      * @param string|null $eventIntentId
+     * @param int|null $amount In centavos
+     * @param string|null $currency
+     * @param string|null $eventSessionId
      * @return void
      */
-    private function processPaymentPaid(?string $paymentId, ?string $eventIntentId = null): void
-    {
+    private function processPaymentPaid(
+        ?string $paymentId,
+        ?string $eventIntentId = null,
+        ?int $amount = 100000,
+        ?string $currency = 'PHP',
+        ?string $eventSessionId = null
+    ): void {
         $controller = $this->controller();
         (new \ReflectionMethod($controller, 'processPaymentPaid'))
-            ->invoke($controller, '000000007', $paymentId, $eventIntentId, null);
+            ->invoke($controller, '000000007', $paymentId, $eventIntentId, $eventSessionId, $amount, $currency);
     }
 
     /**

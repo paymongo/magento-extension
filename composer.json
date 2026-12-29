@@ -1,6 +1,6 @@
 {
     "name": "paymongo/module-magento2-paymongo",
-    "version": "2.0.1",
+    "version": "2.0.2",
     "description": "PayMongo payment gateway integration for Magento 2 \u2014 supports cards, GCash, GrabPay, Maya, GooglePay, ShopeePay, BillEase, BPI Online, UnionBank Online, and QR Ph. Luma compatible out of the box.",
     "type": "magento2-module",
     "license": "MIT",

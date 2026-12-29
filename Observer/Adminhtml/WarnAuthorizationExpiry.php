@@ -22,7 +22,9 @@ use Magento\Sales\Model\Order;
  * still valid gets a notice, one within 2 days of expiry a warning, and one that has
  * expired an error saying PayMongo can no longer capture it. When the capture has to be
  * made with the "Capture from PayMongo" button instead (an earlier attempt failed, or the
- * order shipped without one), the message says so rather than pointing at shipping.
+ * order shipped without one), the message says so rather than pointing at shipping. A hold for
+ * a different amount from the order total points at the order's ACTION NEEDED comment instead,
+ * since neither shipping nor the button captures it.
  * PayMongo returns no expiry date; see Model\Order\AuthorizationExpiry for how it is
  * worked out, and which orders have one.
  *
@@ -108,6 +110,31 @@ class WarnAuthorizationExpiry implements ObserverInterface
             \IntlDateFormatter::MEDIUM,
             \IntlDateFormatter::SHORT
         );
+
+        // A hold for a different amount from the order total is neither captured by shipping nor by
+        // the button, so the admin is pointed at the ACTION NEEDED comment instead. Magento cannot
+        // invoice or cancel an order on hold, so while it is held the hold must be removed first.
+        if ($status !== AuthorizationExpiry::STATUS_EXPIRED && $this->paymentCapture->hasAmountMismatch($order)) {
+            $message = $order->getState() === Order::STATE_HOLDED
+                ? __(
+                    'PayMongo is holding the customer\'s card until %1 for an amount that does not match the order '
+                    . 'total, so it was not captured. See the "ACTION NEEDED" order comment: remove the hold, then '
+                    . 'either capture it in the PayMongo Dashboard and invoice it with Capture Offline, or cancel the '
+                    . 'order to release the card.',
+                    $date
+                )
+                : __(
+                    'PayMongo is holding the customer\'s card until %1 for an amount that does not match the order '
+                    . 'total, so it was not captured. See the "ACTION NEEDED" order comment: capture it in the '
+                    . 'PayMongo Dashboard and invoice it with Capture Offline, or cancel the order to release the '
+                    . 'card.',
+                    $date
+                );
+            $status === AuthorizationExpiry::STATUS_EXPIRING_SOON
+                ? $this->messageManager->addWarningMessage($message)
+                : $this->messageManager->addNoticeMessage($message);
+            return;
+        }
 
         $viaButton = $this->paymentCapture->canRetry($order);
 

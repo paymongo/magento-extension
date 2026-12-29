@@ -118,6 +118,11 @@ class CapturePayment extends Action implements HttpPostActionInterface
         try {
             // Re-read inside the lock: another click, or the shipment, may have captured it meanwhile.
             $order = $this->orderFactory->create()->load($orderId);
+            // The button is gone once a mismatch is reported, but a page opened before still has it.
+            if ($this->paymentCapture->hasAmountMismatch($order)) {
+                $this->messageManager->addErrorMessage($this->stillMismatchedMessage($order));
+                return $resultRedirect;
+            }
             if (!$this->paymentCapture->canRetry($order)) {
                 $this->messageManager->addNoticeMessage(
                     __('Order #%1 has no PayMongo payment waiting to be captured.', $order->getIncrementId())
@@ -178,6 +183,18 @@ class CapturePayment extends Action implements HttpPostActionInterface
                 $this->invoice($order, $paymentIntentId, $capture['outcome']);
                 return;
 
+            case PaymentCapture::OUTCOME_AMOUNT_MISMATCH:
+                $reported = $this->paymentCapture->holdForAmountMismatch($order, $paymentIntentId, $capture);
+                $order->save();
+                $this->messageManager->addErrorMessage($reported
+                    ? __(
+                        'PayMongo authorised a different amount from the total of order #%1, so the payment was '
+                        . 'not captured and the customer has not been charged. See the order comments.',
+                        $order->getIncrementId()
+                    )
+                    : $this->stillMismatchedMessage($order));
+                return;
+
             case PaymentCapture::OUTCOME_NOT_CAPTURED:
                 $stillHeld = $capture['status'] === PaymentCapture::HELD_STATUS;
                 $this->recordFailure($order, PaymentCapture::RESULT_NOT_CAPTURED, $capture['status'], $stillHeld
@@ -224,6 +241,22 @@ class CapturePayment extends Action implements HttpPostActionInterface
                     $order->getIncrementId()
                 ));
         }
+    }
+
+    /**
+     * What the admin is told when the card hold was already reported as not matching the order total.
+     *
+     * @param Order $order
+     * @return Phrase
+     */
+    private function stillMismatchedMessage(Order $order): Phrase
+    {
+        return __(
+            'PayMongo still holds a different amount from the total of order #%1, so the payment was not '
+            . 'captured and the customer has not been charged. See the "ACTION NEEDED" order comment added '
+            . 'the first time.',
+            $order->getIncrementId()
+        );
     }
 
     /**

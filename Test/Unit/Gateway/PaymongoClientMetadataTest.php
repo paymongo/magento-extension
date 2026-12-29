@@ -81,6 +81,7 @@ class PaymongoClientMetadataTest extends TestCase
         $order = $this->createStub(Order::class);
         $order->method('getOrderCurrencyCode')->willReturn('PHP');
         $order->method('getAllVisibleItems')->willReturn([]);
+        $order->method('getGrandTotal')->willReturn(100.00);
         $order->method('getId')->willReturn(11);
         $order->method('getStoreId')->willReturn(1);
 
