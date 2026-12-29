@@ -185,6 +185,8 @@ class PaymongoClient
             ];
         }
 
+        $lineItems = $this->matchGrandTotal($order, $lineItems);
+
         if (is_array($paymentMethodType)) {
             $methodTypes = $paymentMethodType !== [] ? array_values($paymentMethodType) : self::DEFAULT_PAYMENT_METHOD_TYPES;
         } else {
@@ -230,6 +232,60 @@ class PaymongoClient
         ]);
 
         return $response;
+    }
+
+    /**
+     * Make the line items add up to exactly the order's grand total, which is what PayMongo charges.
+     *
+     * The items are listed from their prices, discounts and shipping, and for most orders they add up
+     * to the grand total. Totals Magento changes outside items and shipping do not: store credit, gift
+     * cards and reward points lower it, while gift wrapping, fixed product tax and fee extensions raise
+     * it, and tax rounding can leave a centavo either way. Before 2.0.2 the customer was then charged
+     * the items' sum instead of the grand total. When the two differ, the order is sent as one line for
+     * the grand total, named like the order's description, so the charge is always exact.
+     * The grand total is the order currency's, and every line is sent in PHP: PayMongo is only offered
+     * for PHP orders (AbstractPaymongoMethod::isAvailable()), so the two are the same.
+     *
+     * An order with nothing to pay never gets here from checkout: Magento only offers its "free"
+     * method when the total is zero (Magento\Payment\Model\Checks\ZeroTotal). The check below
+     * is a guard for an order changed after it was placed; the redirect and the GraphQL resolver
+     * show its message instead of opening a page (CheckoutStart::openPage()).
+     *
+     * @param Order $order
+     * @param array $lineItems Line items built from the order's items and shipping
+     * @return array Line items whose amounts times quantities add up to the grand total
+     * @throws LocalizedException when the order has no amount PayMongo can charge
+     */
+    private function matchGrandTotal(Order $order, array $lineItems): array
+    {
+        $grandTotal = (int) round((float) $order->getGrandTotal() * 100);
+        if ($grandTotal <= 0) {
+            throw new LocalizedException(__(
+                'This order has no amount left to pay, so it cannot be paid through PayMongo. '
+                . 'Please contact the store.'
+            ));
+        }
+
+        $itemsTotal = 0;
+        foreach ($lineItems as $lineItem) {
+            $itemsTotal += $lineItem['amount'] * $lineItem['quantity'];
+        }
+        if ($itemsTotal === $grandTotal) {
+            return $lineItems;
+        }
+
+        $this->logger->info('PayMongo line items differ from the grand total, sending the order as one line', [
+            'order_id'    => $order->getIncrementId(),
+            'items_total' => $itemsTotal,
+            'grand_total' => $grandTotal,
+        ]);
+
+        return [[
+            'name'     => $this->paymentReference->buildDescription($order),
+            'quantity' => 1,
+            'amount'   => $grandTotal,
+            'currency' => 'PHP',
+        ]];
     }
 
     /**

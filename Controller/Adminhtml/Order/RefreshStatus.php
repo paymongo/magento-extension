@@ -7,6 +7,7 @@ namespace PayMongo\Payment\Controller\Adminhtml\Order;
 use PayMongo\Payment\Logger\Logger;
 use PayMongo\Payment\Model\Order\CaptureMode;
 use PayMongo\Payment\Model\Order\PaymentConfirmation;
+use PayMongo\Payment\Model\Order\PaymentVerification;
 use Magento\Backend\App\Action;
 use Magento\Backend\App\Action\Context;
 use Magento\Framework\Controller\Result\Redirect;
@@ -50,11 +51,11 @@ class RefreshStatus extends Action
     public const REFRESHABLE_STATES = PaymentConfirmation::AWAITING_PAYMENT_STATES;
 
     /**
-     * Same lock name and wait the Webhook and Success controllers use, so a refresh that
-     * coincides with the webhook cannot invoice the order twice.
+     * Same lock name the Webhook and Success controllers use, so a refresh that coincides with
+     * the webhook cannot invoice the order twice. It waits as long as the other admin actions.
      */
     private const ORDER_LOCK_PREFIX = \PayMongo\Payment\Model\Order\PaymentCapture::ORDER_LOCK_PREFIX;
-    private const ORDER_LOCK_TIMEOUT = \PayMongo\Payment\Model\Order\PaymentCapture::ORDER_LOCK_TIMEOUT;
+    private const ORDER_LOCK_TIMEOUT = \PayMongo\Payment\Model\Order\PaymentCapture::ADMIN_LOCK_TIMEOUT;
 
     public function __construct(
         Context $context,
@@ -66,7 +67,8 @@ class RefreshStatus extends Action
         private readonly OrderSender $orderSender,
         private readonly CaptureMode $captureMode,
         private readonly LockManagerInterface $lockManager,
-        private readonly Logger $logger
+        private readonly Logger $logger,
+        private readonly PaymentVerification $paymentVerification
     ) {
         parent::__construct($context);
     }
@@ -176,6 +178,9 @@ class RefreshStatus extends Action
      * repository, so a webhook that confirmed it while this request waited is seen and the
      * order is not invoiced twice. See Controller\Payment\Success::finalizeUnderLock().
      *
+     * A payment that is not the order's grand total puts the order on hold instead
+     * (PaymentVerification), and an Authorize Only card hold is then never captured.
+     *
      * @param Order $order
      * @param array $result PaymentConfirmation result
      * @return void
@@ -209,7 +214,35 @@ class RefreshStatus extends Action
                 $payment->setAdditionalInformation('paymongo_payment_id', $result['payment_id']);
             }
 
-            if ($result['authorized'] || $this->captureMode->isAuthorizeOnly($order)) {
+            $isAuthorizeOnly = $result['authorized'] || $this->captureMode->isAuthorizeOnly($order);
+
+            if (!$this->paymentVerification->amountMatches($order, $result['amount'], $result['currency'])) {
+                if ($isAuthorizeOnly) {
+                    $this->holdCardForMismatch($order, $result);
+                    return;
+                }
+                $held = $this->paymentVerification->holdForMismatch(
+                    $order,
+                    $result['amount'],
+                    $result['currency'],
+                    $result['payment_id'] ?: $result['payment_intent_id']
+                );
+                $this->orderRepository->save($order);
+                $this->messageManager->addWarningMessage($held
+                    ? __(
+                        'PayMongo\'s payment for order #%1 does not match the order total, so the order was put on '
+                        . 'hold instead of being confirmed. See the order comments.',
+                        $order->getIncrementId()
+                    )
+                    : __(
+                        'PayMongo\'s payment for order #%1 does not match the order total, as already noted in the '
+                        . 'order comments. Create the invoice yourself if the payment is correct.',
+                        $order->getIncrementId()
+                    ));
+                return;
+            }
+
+            if ($isAuthorizeOnly) {
                 $this->processAuthorizedOrder($order);
             } else {
                 $this->processSuccessfulOrder($order);
@@ -217,6 +250,39 @@ class RefreshStatus extends Action
         } finally {
             $this->lockManager->unlock($lockName);
         }
+    }
+
+    /**
+     * Hold an Authorize Only order whose card PayMongo authorised for a different amount, without capturing it.
+     *
+     * The card is only held, not charged yet, so the admin is told to capture it in the PayMongo
+     * Dashboard or cancel the order, not to refund it (PaymentVerification::holdForAuthorisationMismatch()).
+     *
+     * @param Order $order
+     * @param array $result PaymentConfirmation result
+     * @return void
+     */
+    private function holdCardForMismatch(Order $order, array $result): void
+    {
+        $held = $this->paymentVerification->holdForAuthorisationMismatch(
+            $order,
+            $result['amount'],
+            $result['currency'],
+            (string) $order->getPayment()->getAdditionalInformation('paymongo_payment_intent_id') ?: null
+        );
+        $this->orderRepository->save($order);
+        $this->messageManager->addWarningMessage($held
+            ? __(
+                'PayMongo authorised a different amount from the total of order #%1 on the customer\'s card, so the '
+                . 'order was put on hold instead of being confirmed, and the payment will not be captured. See the '
+                . 'order comments.',
+                $order->getIncrementId()
+            )
+            : __(
+                'PayMongo still holds a different amount from the total of order #%1, so the payment was not '
+                . 'captured. See the "ACTION NEEDED" order comment added the first time.',
+                $order->getIncrementId()
+            ));
     }
 
     private function processSuccessfulOrder(Order $order): void

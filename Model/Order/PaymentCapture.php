@@ -75,6 +75,12 @@ class PaymentCapture
     public const OUTCOME_UNCONFIRMED = 'unconfirmed';
 
     /**
+     * capture() outcome: PayMongo holds a different amount from the order's grand total, so nothing
+     * was captured. The caller records it with holdForAmountMismatch().
+     */
+    public const OUTCOME_AMOUNT_MISMATCH = 'amount_mismatch';
+
+    /**
      * The payment intent status of a card hold PayMongo still has, which can be captured.
      */
     public const HELD_STATUS = 'awaiting_capture';
@@ -91,6 +97,17 @@ class PaymentCapture
      */
     public const ORDER_LOCK_PREFIX = 'paymongo_order_';
     public const ORDER_LOCK_TIMEOUT = 30;
+
+    /**
+     * How long an admin action waits for the order's lock: shipping, Capture from PayMongo,
+     * Capture Online and Refresh from PayMongo.
+     *
+     * Shorter than ORDER_LOCK_TIMEOUT so the admin always gets an answer. A store whose PHP
+     * stops a request after 30 seconds otherwise ended the request while it still waited, and
+     * the admin saw an error page instead of "already being updated". The lock is normally held
+     * for a few seconds, while PayMongo is asked.
+     */
+    public const ADMIN_LOCK_TIMEOUT = 10;
 
     /**
      * Payment intent statuses in which PayMongo has certainly not taken the customer's
@@ -149,6 +166,9 @@ class PaymentCapture
     /** @var Logger */
     private Logger $logger;
 
+    /** @var PaymentVerification */
+    private PaymentVerification $paymentVerification;
+
     /**
      * @param PaymongoClient $paymongoClient
      * @param PaymentConfirmation $paymentConfirmation
@@ -159,6 +179,7 @@ class PaymentCapture
      * @param LockManagerInterface $lockManager
      * @param AuditLogger $auditLogger
      * @param Logger $logger
+     * @param PaymentVerification $paymentVerification
      */
     public function __construct(
         PaymongoClient $paymongoClient,
@@ -169,7 +190,8 @@ class PaymentCapture
         OrderFactory $orderFactory,
         LockManagerInterface $lockManager,
         AuditLogger $auditLogger,
-        Logger $logger
+        Logger $logger,
+        PaymentVerification $paymentVerification
     ) {
         $this->paymongoClient = $paymongoClient;
         $this->paymentConfirmation = $paymentConfirmation;
@@ -180,6 +202,7 @@ class PaymentCapture
         $this->lockManager = $lockManager;
         $this->auditLogger = $auditLogger;
         $this->logger = $logger;
+        $this->paymentVerification = $paymentVerification;
     }
 
     /**
@@ -297,12 +320,18 @@ class PaymentCapture
      * shipped before 2.0.1, whose failed capture was only logged, or a capture skipped
      * because the order was locked).
      *
+     * Not for a card hold already reported as not matching the order total: capturing it again
+     * would be refused for the same reason, since a placed order's total cannot change.
+     *
      * @param Order $order
      * @return bool
      */
     public function canRetry(Order $order): bool
     {
-        if (in_array($order->getState(), self::FINISHED_STATES, true) || !$this->isUncaptured($order)) {
+        if (in_array($order->getState(), self::FINISHED_STATES, true)
+            || !$this->isUncaptured($order)
+            || $this->hasAmountMismatch($order)
+        ) {
             return false;
         }
 
@@ -318,6 +347,26 @@ class PaymentCapture
         }
 
         return false;
+    }
+
+    /**
+     * Whether the order's card hold was not captured because it is for a different amount from the total.
+     *
+     * Set by holdForAmountMismatch() for the order's current payment intent. The admin resolves it
+     * in the PayMongo Dashboard (capture there, then invoice with Capture Offline) or cancels the
+     * order, so the button and the expiry notice stop pointing at Capture from PayMongo.
+     *
+     * @param Order $order
+     * @return bool
+     */
+    public function hasAmountMismatch(Order $order): bool
+    {
+        $paymentIntentId = $this->getPaymentIntentId($order);
+        $reported = (string) $order->getPayment()?->getAdditionalInformation(PaymentVerification::MISMATCH_KEY);
+
+        return $paymentIntentId !== null
+            && $this->getResult($order) === self::RESULT_NOT_CAPTURED
+            && str_starts_with($reported, $paymentIntentId . ':');
     }
 
     /**
@@ -344,12 +393,15 @@ class PaymentCapture
     /**
      * Take the order's lock, shared with the webhook, Success and Refresh from PayMongo.
      *
+     * Used by admin actions only (shipping, Capture from PayMongo and Capture Online), so it
+     * waits ADMIN_LOCK_TIMEOUT.
+     *
      * @param Order $order
      * @return bool False if another process held it for the whole wait
      */
     public function lock(Order $order): bool
     {
-        return $this->lockManager->lock(self::ORDER_LOCK_PREFIX . $order->getIncrementId(), self::ORDER_LOCK_TIMEOUT);
+        return $this->lockManager->lock(self::ORDER_LOCK_PREFIX . $order->getIncrementId(), self::ADMIN_LOCK_TIMEOUT);
     }
 
     /**
@@ -366,6 +418,12 @@ class PaymentCapture
     /**
      * Ask PayMongo to capture the order's card hold, and work out whether the customer was charged.
      *
+     * PayMongo is asked about the hold first. Only a card still held for exactly the order's grand total
+     * is captured, and for the amount authorised: before 2.0.2 the capture asked for the grand total,
+     * which could differ from what the card was authorised for. A hold for a different amount is not
+     * captured (OUTCOME_AMOUNT_MISMATCH; the caller records it with holdForAmountMismatch()). A hold
+     * PayMongo has already captured, or no longer has, is reported as such without a capture call.
+     *
      * When the customer was charged, the PayMongo payment (pay_…) behind the capture is stored
      * on the order's payment as paymongo_payment_id, as the webhook does for a payment made at
      * checkout. It becomes the invoice's transaction ID, which a credit memo refunds online.
@@ -373,18 +431,48 @@ class PaymentCapture
      *
      * @param Order $order
      * @param string $paymentIntentId
-     * @return array{outcome: string, status: ?string}
-     *         outcome is one of the OUTCOME_* constants; status is the intent's status after a
-     *         failed capture call, or null if PayMongo could not be asked
+     * @return array{outcome: string, status: ?string, amount?: ?int, currency?: ?string}
+     *         outcome is one of the OUTCOME_* constants; status is the intent's status, or null if
+     *         PayMongo could not be asked. A mismatch also gives the amount and currency authorised.
      */
     public function capture(Order $order, string $paymentIntentId): array
     {
         $storeId = (int) $order->getStoreId();
-        $amountCentavos = (int) round((float) $order->getGrandTotal() * 100);
+
+        try {
+            $hold = $this->paymentConfirmation->checkPaymentIntent($paymentIntentId, $storeId);
+        } catch (\Exception $lookupEx) {
+            $this->logger->error('PaymentCapture: could not retrieve the payment intent before capturing', [
+                'order_id'          => $order->getIncrementId(),
+                'payment_intent_id' => $paymentIntentId,
+                'error'             => $lookupEx->getMessage(),
+            ]);
+            return ['outcome' => self::OUTCOME_UNCONFIRMED, 'status' => null];
+        }
+
+        if ($hold['pi_status'] !== self::HELD_STATUS) {
+            return $this->outcomeOf($order, $hold['pi_status'], $hold['payment_id'] ?? null);
+        }
+
+        if (!$this->paymentVerification->amountMatches($order, $hold['amount'], $hold['currency'])) {
+            $this->logger->warning('PaymentCapture: card hold is not the order total, not captured', [
+                'order_id'          => $order->getIncrementId(),
+                'payment_intent_id' => $paymentIntentId,
+                'authorised'        => $hold['amount'],
+                'currency'          => $hold['currency'],
+                'order_amount'      => $this->paymentVerification->orderAmount($order),
+            ]);
+            return [
+                'outcome'  => self::OUTCOME_AMOUNT_MISMATCH,
+                'status'   => self::HELD_STATUS,
+                'amount'   => $hold['amount'],
+                'currency' => $hold['currency'],
+            ];
+        }
 
         $response = null;
         try {
-            $response = $this->paymongoClient->capturePaymentIntent($paymentIntentId, $amountCentavos, $storeId);
+            $response = $this->paymongoClient->capturePaymentIntent($paymentIntentId, (int) $hold['amount'], $storeId);
         } catch (\Exception $captureEx) {
             $this->logger->warning('PaymentCapture: capture call failed, checking the payment intent', [
                 'order_id'          => $order->getIncrementId(),
@@ -418,6 +506,41 @@ class PaymentCapture
             $paymentId = null;
         }
 
+        return $this->outcomeOf($order, $status, $paymentId);
+    }
+
+    /**
+     * Record that the order's card hold is not its total: not captured, order on hold, admin alerted.
+     *
+     * For a capture() that returned OUTCOME_AMOUNT_MISMATCH. The result is "not captured" with the card
+     * still held, so the hold's expiry stays visible (PaymentVerification::holdForAuthorisationMismatch()).
+     * The caller saves the order.
+     *
+     * @param Order $order
+     * @param string $paymentIntentId
+     * @param array $capture The capture() result
+     * @return bool Whether the order was held and the admin alerted (false if this hold was reported before)
+     */
+    public function holdForAmountMismatch(Order $order, string $paymentIntentId, array $capture): bool
+    {
+        return $this->paymentVerification->holdForAuthorisationMismatch(
+            $order,
+            $capture['amount'] ?? null,
+            $capture['currency'] ?? null,
+            $paymentIntentId
+        );
+    }
+
+    /**
+     * The capture() outcome for a payment intent PayMongo did not capture just now.
+     *
+     * @param Order $order
+     * @param string|null $status The intent's status, or null if PayMongo could not be asked
+     * @param string|null $paymentId The paid payment behind it, if PayMongo named one
+     * @return array{outcome: string, status: ?string}
+     */
+    private function outcomeOf(Order $order, ?string $status, ?string $paymentId): array
+    {
         if ($status === self::CAPTURED_STATUS) {
             // The intent was just looked up, so a missing payment is not looked up again.
             $this->keepPaymentId($order, $paymentId, false);
@@ -521,8 +644,9 @@ class PaymentCapture
      * @param float $baseAmount The invoice's grand total in the base currency, as Magento
      *        passes it to the payment method
      * @return void
-     * @throws LocalizedException when the invoice is not for the whole order, or PayMongo did
-     *         not capture the payment, or could not confirm it, so Magento does not create the invoice
+     * @throws LocalizedException when the invoice is not for the whole order, the order is being
+     *         updated by another process, or PayMongo did not capture the payment, or could not
+     *         confirm it, so Magento does not create the invoice
      */
     public function captureOnInvoice(Order $order, float $baseAmount): void
     {
@@ -547,12 +671,58 @@ class PaymentCapture
             return;
         }
 
+        // Already reported: asking PayMongo again would find the same hold, since a placed order's
+        // total cannot change.
+        if ($this->hasAmountMismatch($order)) {
+            throw new LocalizedException($this->stillMismatchedOnInvoice($order));
+        }
+
         if (!$this->isWholeOrder($order, $baseAmount)) {
             throw new LocalizedException(__(
                 'This invoice is for only part of order #%1, and PayMongo can only capture its card payment '
                 . 'once, for the full order amount, so the payment was not captured. Invoice the whole order '
                 . 'at once. If part of it is already invoiced, collect the rest another way and invoice it '
                 . 'with Capture Offline.',
+                $order->getIncrementId()
+            ));
+        }
+
+        // The shipment and "Capture from PayMongo" capture under the order's lock, so this does too.
+        // Their own invoices never reach this point while holding it: they record the payment as
+        // captured first, so this returned above.
+        if (!$this->lock($order)) {
+            throw new LocalizedException(__(
+                'Order #%1 is already being updated, so the payment was not captured and the invoice was not '
+                . 'created. Please try again in a moment.',
+                $order->getIncrementId()
+            ));
+        }
+        try {
+            $this->captureForInvoice($order, $paymentIntentId, $result);
+        } finally {
+            $this->unlock($order);
+        }
+    }
+
+    /**
+     * Capture the card hold for captureOnInvoice(), under the order's lock, and record the outcome.
+     *
+     * The outcome is saved before the lock is released, so a shipment or a "Capture from PayMongo"
+     * click waiting on it finds the payment captured, instead of capturing and invoicing it again.
+     *
+     * @param Order $order
+     * @param string $paymentIntentId
+     * @param string|null $result The capture result the order had when the invoice was started
+     * @return void
+     * @throws LocalizedException when PayMongo did not capture the payment, or could not confirm it
+     */
+    private function captureForInvoice(Order $order, string $paymentIntentId, ?string $result): void
+    {
+        // Another process may have captured or invoiced the order while this one waited for the lock.
+        if ($this->resultChanged($order, $result)) {
+            throw new LocalizedException(__(
+                'The PayMongo payment for order #%1 changed while this invoice was being created, so it was '
+                . 'not captured again and the invoice was not created. Reload the order and check it.',
                 $order->getIncrementId()
             ));
         }
@@ -585,6 +755,18 @@ class PaymentCapture
                 ));
                 return;
 
+            case self::OUTCOME_AMOUNT_MISMATCH:
+                // Magento does not save the order when the invoice is refused, so the hold and the
+                // alert go on a fresh copy.
+                if (!$this->recordAmountMismatch((int) $order->getId(), $paymentIntentId, $capture)) {
+                    throw new LocalizedException($this->stillMismatchedOnInvoice($order));
+                }
+                throw new LocalizedException(__(
+                    'PayMongo authorised a different amount from the order total on the customer\'s card, so the '
+                    . 'payment was not captured and the invoice was not created. The order has been put on hold; '
+                    . 'see its comments.'
+                ));
+
             case self::OUTCOME_NOT_CAPTURED:
                 throw new LocalizedException(__(
                     'PayMongo did not capture the payment (payment intent %1 is %2), so the invoice was not '
@@ -602,6 +784,36 @@ class PaymentCapture
                     $this->statusLabel($status)
                 ));
         }
+    }
+
+    /**
+     * The refusal for an invoice whose card hold was already reported as not matching the order total.
+     *
+     * @param Order $order
+     * @return Phrase
+     */
+    private function stillMismatchedOnInvoice(Order $order): Phrase
+    {
+        return __(
+            'PayMongo still holds a different amount from the total of order #%1, so the payment was not '
+            . 'captured and the invoice was not created. See the "ACTION NEEDED" order comment: capture it in '
+            . 'the PayMongo Dashboard and invoice it with Capture Offline, or cancel the order to release the card.',
+            $order->getIncrementId()
+        );
+    }
+
+    /**
+     * Whether the order's saved capture result is no longer the one this process read.
+     *
+     * @param Order $order
+     * @param string|null $result
+     * @return bool
+     */
+    private function resultChanged(Order $order, ?string $result): bool
+    {
+        $fresh = $this->orderFactory->create()->load((int) $order->getId());
+
+        return $fresh->getId() && $this->getResult($fresh) !== $result;
     }
 
     /**
@@ -821,6 +1033,37 @@ class PaymentCapture
                 'result'   => $result,
                 'error'    => $e->getMessage(),
             ]);
+        }
+    }
+
+    /**
+     * Record an amount mismatch found while an invoice was being created, on a fresh copy of the order.
+     *
+     * @param int $orderId
+     * @param string $paymentIntentId
+     * @param array $capture The capture() result
+     * @return bool False if this hold was reported before, so the order was not held again
+     */
+    private function recordAmountMismatch(int $orderId, string $paymentIntentId, array $capture): bool
+    {
+        try {
+            $fresh = $this->orderFactory->create()->load($orderId);
+            if (!$fresh->getId()) {
+                return true;
+            }
+
+            $reported = $this->holdForAmountMismatch($fresh, $paymentIntentId, $capture);
+            $fresh->save();
+
+            return $reported;
+        } catch (\Exception $e) {
+            $this->logger->critical('PaymentCapture: could not record a card hold that is not the order total', [
+                'order_id'          => $orderId,
+                'payment_intent_id' => $paymentIntentId,
+                'error'             => $e->getMessage(),
+            ]);
+
+            return true;
         }
     }
 

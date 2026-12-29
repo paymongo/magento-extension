@@ -42,17 +42,67 @@ A Magento 2 payment integration for [PayMongo](https://www.paymongo.com/), the l
 
 ### Via Composer (recommended)
 
+Install the latest release by its exact version number:
+
 ```bash
-composer require paymongo/module-magento2-paymongo
+composer require paymongo/module-magento2-paymongo:2.0.2
 bin/magento module:enable PayMongo_Payment
 bin/magento setup:upgrade
 bin/magento cache:flush
 ```
 
+Commit both `composer.json` and `composer.lock`, and deploy with `composer install`, so every
+server runs exactly the version you tested.
+
+### Staying on the latest release
+
+Keep your store on the latest release. New releases carry fixes and security updates, and
+because the install command names an exact version, Composer does not move your store to a
+newer one on its own.
+
+Check for a newer release regularly:
+
+```bash
+composer outdated paymongo/module-magento2-paymongo
+```
+
+If the `latest` line shows a higher version than the `versions` line, upgrade by following the
+[Upgrade Guide](docs/UPGRADE.md). Releases are listed on the
+[releases page](https://github.com/paymongo/magento-extension/releases); to be notified of new
+ones, open the repository on GitHub and choose **Watch → Custom → Releases**.
+
+### Verifying a release
+
+Before you deploy a new version, check that the code Composer downloaded is the code PayMongo
+released.
+
+1. Show what Composer installed:
+
+   ```bash
+   composer show paymongo/module-magento2-paymongo | grep -E '^(versions|source|dist)'
+   ```
+
+   The `source` line must point to `https://github.com/paymongo/magento-extension.git`. The
+   40-character value at the end of the `source` and `dist` lines is the commit that was
+   installed.
+
+2. Show the commit PayMongo tagged for that version (replace `2.0.2` with yours):
+
+   ```bash
+   git ls-remote https://github.com/paymongo/magento-extension.git 'refs/tags/v2.0.2*'
+   ```
+
+   If two lines are printed, use the one ending in `^{}`.
+
+3. The two commits must be identical. If they differ, or the `source` line points anywhere
+   else, do not deploy that version — stay on the one you have and contact PayMongo support.
+
 ### Manual installation
 
-1. Copy the module directory into `app/code/PayMongo/Payment/`.
-2. Run the setup commands above.
+1. Download the release you want from the
+   [releases page](https://github.com/paymongo/magento-extension/releases) — not the `main` branch.
+2. Copy the module directory into `app/code/PayMongo/Payment/`.
+3. Run the `bin/magento` commands above.
 
 ---
 
@@ -210,7 +260,8 @@ Refunds are initiated from the order's invoice: **Sales → Orders → [Order] �
 When **Payment Action** is set to `Authorize Only` on the card method:
 
 - The customer's card is authorized at order placement but not charged.
-- The charge is captured automatically when the merchant creates a shipment for the order.
+- The charge is captured automatically when the merchant creates a shipment for the order. Before capturing, the module asks PayMongo how much the card is held for and captures exactly that. If PayMongo can't be reached for that check, nothing is captured: the order is put **On Hold** as unconfirmed, and **Capture from PayMongo** tries again.
+- If the card is held for a different amount from the order total, it is never captured: the order is put **On Hold** with an "ACTION NEEDED" comment and an admin alert. Capture it in the PayMongo Dashboard and invoice it with **Capture Offline**, or click **Unhold** and then **Cancel** to release the card.
 - If PayMongo does not capture the charge — the authorisation expired or was cancelled, or the capture was declined — the shipment is still saved but no invoice is created. The order is put **On Hold** with a comment saying the customer has not been charged — or, if PayMongo could not confirm it either way, to check the PayMongo Dashboard before collecting payment again — and you see an error. Later shipments of the same order do not try to capture again.
 - If PayMongo takes the money but the invoice cannot be created, the order is put **On Hold** with a comment saying the customer HAS been charged.
 - Such orders get a **Capture from PayMongo** button (for admins allowed to capture payments), and so does an order that shipped without its payment being captured. It asks PayMongo to take the held money and, if that works, releases the hold and invoices the order. If PayMongo had already taken the payment — captured on PayMongo's side, say — it invoices the order without charging the customer again. If the card is no longer held, it tells you to collect payment another way.
@@ -248,6 +299,8 @@ PayMongo issues a single test key pair and a single live key pair per account �
 The Reconciliation Tool is unaffected by this: it matches every PayMongo transaction to a Magento order strictly by PayMongo's payment ID (globally unique, assigned by PayMongo), never by guessing from the order increment ID — so a shared key pair can never cause a payment from one installation to be wrongly matched against an unrelated order in another.
 
 What shared keys do affect is scope: the Payments/Refunds tables and discrepancy checks are not filtered per installation, so for a given date range they'll show every installation's activity mixed together. The `MGN-` prefix marks a row as Magento's but is the same on every installation, so to tell two installations apart, cross-reference the order increment ID shown in each row against the install you're reconciling.
+
+**Give each installation its own order number prefix** (for example `A` on one and `B` on the other), so the same order number never exists on two of them. Magento has no admin setting for this: a developer sets the `prefix` for each store's order sequence in the `sales_sequence_profile` table. The module only confirms an order from a payment made on that order's own PayMongo checkout, for the order's total, but unique order numbers keep the PayMongo Dashboard, reconciliation and support requests unambiguous.
 
 ---
 
@@ -369,23 +422,40 @@ PayMongo/Payment/
 
 ### Running tests
 
-The module currently ships no automated tests — there is no `Test/` directory, and the
-command previously documented here pointed at a path that does not exist. Changes are
-verified manually against a Magento install (Luma checkout, sandbox credentials).
+Unit tests live in `Test/Unit/` and run on Magento's unit test framework. From a Magento
+install with the module in `app/code/PayMongo/Payment`:
 
-Adding unit coverage is worthwhile, starting with the pieces where a silent mistake is
-most expensive: `Setup/Patch/Data/*` (one-way credential migration run during a merchant's
-deploy), `Gateway/PaymongoClient::createCheckoutSession()` line-item and discount
-arithmetic, and `Helper/Config` scope resolution. Once a `Test/Unit/` directory exists:
+```bash
+cd /path/to/magento/dev/tests/unit
+../../../vendor/bin/phpunit ../../../app/code/PayMongo/Payment/Test/Unit
+```
+
+The coding standard and static analysis run from the Magento root:
 
 ```bash
 cd /path/to/magento
-vendor/bin/phpunit -c dev/tests/unit/phpunit.xml.dist app/code/PayMongo/Payment/Test/
+vendor/bin/phpcs --standard=Magento2 --extensions=php,phtml,graphqls app/code/PayMongo/Payment
+vendor/bin/phpstan analyse -c app/code/PayMongo/Payment/phpstan.neon.dist
 ```
+
+DevTeam runs all three on every change during development, before a release is published.
 
 ---
 
 ## Changelog
+
+### 2.0.2
+
+**Upgrading to 2.0.2 requires running `bin/magento setup:upgrade`.** The module's declared version changed, and Magento refuses to serve pages until the database records it. No data or schema change is applied.
+
+- **An order awaiting payment is now confirmed only when PayMongo's amount and currency match its grand total.** The webhook, the customer's return to the success page and **Refresh from PayMongo** all check this against the order's own PayMongo checkout. A different amount or currency puts the order **On Hold** with an "ACTION NEEDED" comment and a **System Messages** alert, once per payment; the customer returning from PayMongo still sees the success page
+- **What to do with a held order:** check the payment named in the comment in the PayMongo Dashboard. If it is correct, click **Unhold**, then **Invoice**; if not, refund the customer in the Dashboard, then click **Unhold** and **Cancel**. For an Authorize Only card order, the card has not been charged, and shipping or invoicing the order will not charge it: capture it in the Dashboard, then **Unhold** and invoice with **Capture Offline**, or **Unhold** and **Cancel** to release the card
+- **The webhook no longer confirms an order that has no PayMongo checkout stored, or was placed with another payment method.** When a payment event leaves out the amount, the webhook asks PayMongo for it. If PayMongo can't be reached or can't give the amount yet, the webhook answers 503, so PayMongo sends the event again later
+- **PayMongo's payment page can now show one line instead of the items.** When items, discounts and shipping do not add up to the grand total (store credit, gift cards, reward points, fixed product tax or a discount applied before tax, for example, and some ordinary orders where tax is rounded per row), the order is sent as one line, "Magento Order #…", for the total
+- **Fixed: PayMongo could be asked to charge a different amount from the order total** when the items, discounts and shipping did not add up to it. A checkout now always asks for exactly the grand total, and an order with nothing left to pay is refused with a message
+- **Fixed: capturing an Authorize Only order asked for the grand total, even when the card was authorised for a different amount.** The module now asks PayMongo about the hold first and captures the authorised amount only when it matches the total. If the amounts differ, nothing is captured and the order goes **On Hold**, whether this is found at checkout, on shipment, or with **Capture from PayMongo** or Capture Online. If PayMongo can't be reached for this check, nothing is captured either
+- **Capture Online now waits its turn when the order is already being updated**, like shipping and **Capture from PayMongo**, and refuses the invoice if it cannot. All three wait up to 10 seconds, and so does **Refresh from PayMongo**; before, shipping, **Capture from PayMongo** and Refresh waited up to 30
+- **Installations sharing one PayMongo account should each have their own order number prefix**, set by a developer, as Magento has no admin setting for it. See [Multiple installations sharing one PayMongo account](#multiple-installations-sharing-one-paymongo-account)
 
 ### 2.0.1
 

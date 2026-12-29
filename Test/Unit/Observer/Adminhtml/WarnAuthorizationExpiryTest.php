@@ -44,6 +44,9 @@ class WarnAuthorizationExpiryTest extends TestCase
     /** @var bool Whether the order's capture is left to the Capture from PayMongo button */
     private bool $viaButton = false;
 
+    /** @var bool Whether the card hold was reported as not matching the order total */
+    private bool $mismatch = false;
+
     /** @var WarnAuthorizationExpiry */
     private WarnAuthorizationExpiry $observer;
 
@@ -61,6 +64,7 @@ class WarnAuthorizationExpiryTest extends TestCase
 
         $paymentCapture = $this->createStub(PaymentCapture::class);
         $paymentCapture->method('canRetry')->willReturnCallback(fn () => $this->viaButton);
+        $paymentCapture->method('hasAmountMismatch')->willReturnCallback(fn () => $this->mismatch);
 
         $this->observer = new WarnAuthorizationExpiry(
             $this->orderRepository,
@@ -141,6 +145,68 @@ class WarnAuthorizationExpiryTest extends TestCase
     }
 
     /**
+     * A hold for a different amount from the order total is captured neither by shipping nor by the
+     * button, so the message points at the ACTION NEEDED comment and offers neither.
+     *
+     * @return void
+     */
+    public function testMismatchedHoldPointsToTheActionNeededComment(): void
+    {
+        $this->mismatch = true;
+        $this->givenStatus(AuthorizationExpiry::STATUS_ACTIVE);
+        $this->messageManager->expects($this->once())->method('addNoticeMessage')
+            ->with($this->callback(
+                static fn ($message): bool => str_contains((string) $message, 'ACTION NEEDED')
+                    && str_contains((string) $message, 'until ' . self::FORMATTED_DATE)
+                    && !str_contains((string) $message, 'remove the hold')
+                    && !str_contains((string) $message, 'Use Capture from PayMongo')
+                    && !str_contains((string) $message, 'Creating a shipment')
+            ));
+        $this->messageManager->expects($this->never())->method('addErrorMessage');
+        $this->messageManager->expects($this->never())->method('addWarningMessage');
+
+        $this->observer->execute($this->predispatch('28'));
+    }
+
+    /**
+     * While the mismatched order is on hold, the banner says to remove the hold first: Magento cannot
+     * invoice or cancel an order on hold.
+     *
+     * @return void
+     */
+    public function testMismatchedHoldOnAHeldOrderSaysToRemoveTheHoldFirst(): void
+    {
+        $this->mismatch = true;
+        $this->givenStatus(AuthorizationExpiry::STATUS_ACTIVE, Order::STATE_HOLDED);
+        $this->messageManager->expects($this->once())->method('addNoticeMessage')
+            ->with($this->callback(
+                static fn ($message): bool => str_contains((string) $message, 'ACTION NEEDED')
+                    && str_contains((string) $message, 'remove the hold, then')
+                    && str_contains((string) $message, 'cancel the order to release the card')
+            ));
+        $this->messageManager->expects($this->never())->method('addWarningMessage');
+
+        $this->observer->execute($this->predispatch('28'));
+    }
+
+    /**
+     * A mismatched hold close to expiry is a warning, with the same wording.
+     *
+     * @return void
+     */
+    public function testMismatchedHoldExpiringSoonIsAWarning(): void
+    {
+        $this->mismatch = true;
+        $this->givenStatus(AuthorizationExpiry::STATUS_EXPIRING_SOON);
+        $this->messageManager->expects($this->once())->method('addWarningMessage')
+            ->with($this->messageContaining('ACTION NEEDED'));
+        $this->messageManager->expects($this->never())->method('addErrorMessage');
+        $this->messageManager->expects($this->never())->method('addNoticeMessage');
+
+        $this->observer->execute($this->predispatch('28'));
+    }
+
+    /**
      * An order with no hold waiting for capture gets no message.
      *
      * @return void
@@ -172,9 +238,10 @@ class WarnAuthorizationExpiryTest extends TestCase
      * @param string|null $status
      * @return void
      */
-    private function givenStatus(?string $status): void
+    private function givenStatus(?string $status, string $state = Order::STATE_PROCESSING): void
     {
         $order = $this->createStub(Order::class);
+        $order->method('getState')->willReturn($state);
         $expiresAt = new \DateTimeImmutable('2026-10-17 08:00:00', new \DateTimeZone('UTC'));
         $this->orderRepository->expects($this->once())->method('get')->with(28)->willReturn($order);
         $this->authorizationExpiry->expects($this->once())->method('getExpiresAt')

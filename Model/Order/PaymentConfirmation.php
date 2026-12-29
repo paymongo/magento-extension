@@ -67,7 +67,7 @@ class PaymentConfirmation
      * @param string $sessionId PayMongo checkout session ID (cs_…)
      * @param int $storeId Store whose API keys to use
      * @return array{confirmed: bool, authorized: bool, status: ?string, payment_intent_id: ?string,
-     *               payment_id: ?string, pi_status: ?string}
+     *               payment_id: ?string, pi_status: ?string, amount: ?int, currency: ?string}
      * @throws LocalizedException on an API error
      */
     public function checkCheckoutSession(string $sessionId, int $storeId): array
@@ -76,14 +76,19 @@ class PaymentConfirmation
         $attrs = $session['data']['attributes'] ?? [];
         $status = $attrs['status'] ?? null;
         $paymentIntentId = $attrs['payment_intent']['id'] ?? null;
-        $paymentId = $this->findPaidPaymentId($attrs['payments'] ?? []);
+        $payments = $attrs['payments'] ?? [];
+        $intentAttrs = $attrs['payment_intent']['attributes'] ?? [];
         $piStatus = null;
 
         if ($paymentIntentId) {
             $pi = $this->paymongoClient->retrievePaymentIntent($paymentIntentId, $storeId);
-            $piStatus = $pi['data']['attributes']['status'] ?? null;
-            $paymentId = $paymentId ?? $this->findPaidPaymentId($pi['data']['attributes']['payments'] ?? []);
+            $intentAttrs = $pi['data']['attributes'] ?? [];
+            $piStatus = $intentAttrs['status'] ?? null;
+            if ($this->findPaidPayment($payments) === null) {
+                $payments = $intentAttrs['payments'] ?? [];
+            }
         }
+        $paymentId = $this->findPaidPaymentId($payments);
 
         return [
             'confirmed' => self::isCheckoutSessionPaid($status, $paymentId, $piStatus),
@@ -92,7 +97,7 @@ class PaymentConfirmation
             'payment_intent_id' => $paymentIntentId,
             'payment_id' => $paymentId,
             'pi_status' => $piStatus,
-        ];
+        ] + $this->amountTaken($payments, $intentAttrs);
     }
 
     /**
@@ -106,22 +111,23 @@ class PaymentConfirmation
      * @param string $intentId PayMongo payment intent ID (pi_…)
      * @param int $storeId Store whose API keys to use
      * @return array{confirmed: bool, authorized: bool, status: ?string, payment_intent_id: ?string,
-     *               payment_id: ?string, pi_status: ?string}
+     *               payment_id: ?string, pi_status: ?string, amount: ?int, currency: ?string}
      * @throws LocalizedException on an API error
      */
     public function checkPaymentIntent(string $intentId, int $storeId): array
     {
         $pi = $this->paymongoClient->retrievePaymentIntent($intentId, $storeId);
-        $piStatus = $pi['data']['attributes']['status'] ?? null;
+        $intentAttrs = $pi['data']['attributes'] ?? [];
+        $piStatus = $intentAttrs['status'] ?? null;
 
         return [
             'confirmed' => in_array($piStatus, self::CONFIRMED_INTENT_STATUSES, true),
             'authorized' => $piStatus === 'awaiting_capture',
             'status' => $piStatus,
             'payment_intent_id' => $intentId,
-            'payment_id' => $this->findPaidPaymentId($pi['data']['attributes']['payments'] ?? []),
+            'payment_id' => $this->findPaidPaymentId($intentAttrs['payments'] ?? []),
             'pi_status' => $piStatus,
-        ];
+        ] + $this->amountTaken($intentAttrs['payments'] ?? [], $intentAttrs);
     }
 
     /**
@@ -151,12 +157,59 @@ class PaymentConfirmation
      */
     public function findPaidPaymentId(array $payments): ?string
     {
+        $payment = $this->findPaidPayment($payments);
+
+        return $payment !== null ? (string) $payment['id'] : null;
+    }
+
+    /**
+     * The amount PayMongo took, or holds, and its currency.
+     *
+     * It is the paid payment's amount. With no paid payment, the payment intent's amount is used only
+     * where it is the amount taken or held: a card still held under Authorize Only (the amount
+     * authorised), or an intent PayMongo captured automatically, which always charges its whole
+     * amount. A manually captured intent can be captured for less than it authorised, in the PayMongo
+     * Dashboard, so without its paid payment the amount is not known. Null when it is not known.
+     *
+     * @param array $payments Payment resources from a checkout session or payment intent
+     * @param array $intentAttributes The payment intent's attributes, if known
+     * @return array{amount: ?int, currency: ?string} Amount in centavos
+     */
+    public function amountTaken(array $payments, array $intentAttributes): array
+    {
+        $paid = $this->findPaidPayment($payments);
+        if (isset($paid['attributes']['amount'])) {
+            $source = $paid['attributes'];
+        } elseif (($intentAttributes['status'] ?? null) === 'awaiting_capture'
+            || ($intentAttributes['capture_type'] ?? null) !== 'manual'
+        ) {
+            $source = $intentAttributes;
+        } else {
+            $source = [];
+        }
+        $amount = $source['amount'] ?? null;
+        $currency = $source['currency'] ?? null;
+
+        return [
+            'amount' => is_numeric($amount) ? (int) $amount : null,
+            'currency' => is_string($currency) && $currency !== '' ? $currency : null,
+        ];
+    }
+
+    /**
+     * The first paid payment in a PayMongo payments list, as findPaidPaymentId() picks it.
+     *
+     * @param array $payments
+     * @return array|null The payment resource
+     */
+    private function findPaidPayment(array $payments): ?array
+    {
         foreach ($payments as $payment) {
             $id = $payment['id'] ?? null;
             $status = $payment['attributes']['status'] ?? null;
 
             if ($id && ($status === null || $status === 'paid')) {
-                return (string) $id;
+                return $payment;
             }
         }
 

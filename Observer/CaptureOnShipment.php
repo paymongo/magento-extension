@@ -130,6 +130,9 @@ class CaptureOnShipment implements ObserverInterface
                 case PaymentCapture::OUTCOME_ALREADY_CAPTURED:
                     $this->invoice($order, $paymentIntentId, $capture['outcome']);
                     break;
+                case PaymentCapture::OUTCOME_AMOUNT_MISMATCH:
+                    $this->recordAmountMismatch($order, $paymentIntentId, $capture);
+                    break;
                 default:
                     $this->recordCaptureFailure(
                         $order,
@@ -227,6 +230,46 @@ class CaptureOnShipment implements ObserverInterface
                 $e->getMessage()
             ));
         }
+    }
+
+    /**
+     * Record on the order, and tell the admin, that the card hold is not the order total.
+     *
+     * Nothing was captured: the order is put on hold with an "ACTION NEEDED" comment and a System
+     * Messages alert (PaymentCapture::holdForAmountMismatch()). The shipment stays saved. A hold
+     * reported before, and released by the admin, is not held again, and the notice says so.
+     *
+     * @param Order $order
+     * @param string $paymentIntentId
+     * @param array $capture The PaymentCapture::capture() result
+     * @return void
+     */
+    private function recordAmountMismatch(Order $order, string $paymentIntentId, array $capture): void
+    {
+        $reported = $this->paymentCapture->holdForAmountMismatch($order, $paymentIntentId, $capture);
+
+        try {
+            $order->save();
+        } catch (\Exception $e) {
+            $this->logger->error('CaptureOnShipment: could not save the amount mismatch on the order', [
+                'order_id' => $order->getIncrementId(),
+                'error'    => $e->getMessage(),
+            ]);
+        }
+
+        $this->adminNotice->error($reported
+            ? __(
+                'The shipment was saved, but PayMongo authorised a different amount from the total of order #%1, so '
+                . 'the payment was not captured and the customer has not been charged. The order has been put on '
+                . 'hold; see its comments.',
+                $order->getIncrementId()
+            )
+            : __(
+                'The shipment was saved, but PayMongo still holds a different amount from the total of order #%1, so '
+                . 'the payment was not captured and the customer has not been charged. See the "ACTION NEEDED" order '
+                . 'comment added the first time.',
+                $order->getIncrementId()
+            ));
     }
 
     /**
